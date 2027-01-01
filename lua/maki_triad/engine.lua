@@ -1,0 +1,920 @@
+-- Deterministic 3-model workflow engine for maki-triad.
+-- Orchestrates Model 1 (Architect), Model 2 (Implementer), and Model 3 (Peer Reviewer)
+-- across independent providers with persisted checkpoints, verbatim review handoffs,
+-- repeatable refinement loops, and crash/cancel retry recovery.
+
+local Config = require("maki_triad.config")
+local Format = require("maki_triad.format")
+local Git = require("maki_triad.git")
+local Prompts = require("maki_triad.prompts")
+local Runner = require("maki_triad.runner")
+local State = require("maki_triad.state")
+
+local M = {}
+
+local STAGES = State.STAGES
+
+local VALID_FEEDBACK_MODES = {
+  review_only = true,
+  review_plus_user = true,
+  user_only = true,
+}
+
+local function trim(s)
+  if type(s) ~= "string" then
+    return nil
+  end
+  local out = s:match("^%s*(.-)%s*$")
+  return out ~= "" and out or nil
+end
+
+local function error_result(msg)
+  return { llm_output = "error: " .. msg, is_error = true }
+end
+
+local function markdown_result(text, annotation)
+  return {
+    llm_output = text,
+    format = "markdown",
+    annotation = annotation,
+  }
+end
+
+local function fail_step(host, paths, state, failed_step, err_msg)
+  state.stage = STAGES.FAILED
+  state.failed_step = failed_step
+  state.last_error = err_msg
+  local _, save_err = State.save(host, paths, state)
+  if save_err and host.log and host.log.warn then
+    host.log.warn("maki-triad: " .. save_err)
+  end
+  return error_result(
+    string.format(
+      'Stage "%s" failed: %s\n\nAll completed stages and checkpoints are preserved. '
+        .. 'Call `triad_step({ action = "retry" })` to resume from "%s" without redoing earlier stages.',
+      failed_step,
+      err_msg,
+      failed_step
+    )
+  )
+end
+
+local function resolve_feedback(input, saved_review, reviewer_label)
+  local user_text = trim(input and input.user_feedback)
+  local mode = trim(input and input.feedback_mode)
+
+  if mode and not VALID_FEEDBACK_MODES[mode] then
+    return nil, nil, 'invalid feedback_mode "' .. mode .. '" (expected "review_only", "review_plus_user", or "user_only")'
+  end
+
+  if not mode then
+    if user_text and saved_review and saved_review ~= "" then
+      mode = "review_plus_user"
+    elseif user_text then
+      mode = "user_only"
+    else
+      mode = "review_only"
+    end
+  end
+
+  if mode == "user_only" then
+    if not user_text then
+      return nil, nil, 'user_feedback is required when feedback_mode is "user_only"'
+    end
+    return mode, user_text, nil
+  end
+
+  if not saved_review or saved_review == "" then
+    return nil, nil, "no saved " .. reviewer_label .. " review is available; pass feedback_mode = \"user_only\" with user_feedback"
+  end
+
+  if mode == "review_plus_user" and not user_text then
+    -- User selected "+ my notes" in a form but left the optional notes field blank.
+    mode = "review_only"
+  end
+
+  return mode, user_text, nil
+end
+
+local function run_architect_plan(host, ctx, paths, state, extra_context, override_model, override_thinking)
+  local model_spec = override_model or state.models.architect
+  local thinking = override_thinking ~= nil and override_thinking or state.thinking.architect
+
+  local res, err = Runner.run_subagent(host, ctx, {
+    role = "architect",
+    display_name = "triad:architect (" .. model_spec .. ")",
+    model_spec = model_spec,
+    thinking = thinking,
+    audience = "research_sub",
+    prompt_id = "research",
+    mcp = state.options.include_mcp_architect,
+    extra_system = Prompts.ARCHITECT_SYSTEM_ADDENDUM,
+    message = Prompts.research_plan(state.task, extra_context),
+    checkpoint_path = paths.architect_checkpoint,
+    load_checkpoint = false,
+    save_checkpoint = true,
+  })
+  if err then
+    return nil, err
+  end
+
+  state.models.architect = model_spec
+  state.plan = res.text
+  state.plan_revision = (state.plan_revision or 0) + 1
+  state.has_architect_checkpoint = res.checkpoint_saved == true
+  state.failed_step = nil
+  state.last_error = nil
+  State.record_step(state, "architect", "research_plan", model_spec, res.metrics)
+  State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
+  return res, nil
+end
+
+local function run_architect_revise_plan(host, ctx, paths, state, user_feedback, override_model, override_thinking)
+  local model_spec = override_model or state.models.architect
+  local thinking = override_thinking ~= nil and override_thinking or state.thinking.architect
+
+  local res, err = Runner.run_subagent(host, ctx, {
+    role = "architect",
+    display_name = "triad:architect-revise (" .. model_spec .. ")",
+    model_spec = model_spec,
+    thinking = thinking,
+    audience = "research_sub",
+    prompt_id = "research",
+    mcp = state.options.include_mcp_architect,
+    extra_system = Prompts.ARCHITECT_SYSTEM_ADDENDUM,
+    message = Prompts.revise_plan(state.task, state.plan, user_feedback, false),
+    message_resumed = Prompts.revise_plan(state.task, state.plan, user_feedback, true),
+    checkpoint_path = paths.architect_checkpoint,
+    load_checkpoint = state.has_architect_checkpoint == true,
+    save_checkpoint = true,
+  })
+  if err then
+    return nil, err
+  end
+
+  state.models.architect = model_spec
+  state.plan = res.text
+  state.plan_revision = (state.plan_revision or 0) + 1
+  state.has_architect_checkpoint = res.checkpoint_saved == true
+  state.failed_step = nil
+  state.last_error = nil
+  State.record_step(state, "architect", "revise_plan", model_spec, res.metrics)
+  State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
+  return res, nil
+end
+
+local function run_implementer_initial(host, ctx, paths, state, user_notes, override_model, override_thinking)
+  local model_spec = override_model or state.models.implementer
+  local thinking = override_thinking ~= nil and override_thinking or state.thinking.implementer
+
+  local res, err = Runner.run_subagent(host, ctx, {
+    role = "implementer",
+    display_name = "triad:implementer (" .. model_spec .. ")",
+    model_spec = model_spec,
+    thinking = thinking,
+    audience = "general_sub",
+    prompt_id = "general",
+    mcp = state.options.include_mcp_implementer,
+    extra_system = Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
+    message = Prompts.implement_initial(state.task, state.plan or "", user_notes),
+    checkpoint_path = paths.implementer_checkpoint,
+    load_checkpoint = false,
+    save_checkpoint = true,
+  })
+  if err then
+    return nil, err
+  end
+
+  state.models.implementer = model_spec
+  state.implementation_round = (state.implementation_round or 0) + 1
+  state.latest_implementation = res.text
+  state.has_implementer_checkpoint = res.checkpoint_saved == true
+  state.failed_step = nil
+  state.last_error = nil
+  State.record_step(state, "implementer", "implement_initial", model_spec, res.metrics)
+  State.write_artifact(
+    host,
+    paths,
+    state,
+    "implementation",
+    string.format("02-implementation-r%d.md", state.implementation_round),
+    res.text
+  )
+  return res, nil
+end
+
+local function run_implementer_refine(host, ctx, paths, state, refine_opts, override_model, override_thinking)
+  local model_spec = override_model or state.models.implementer
+  local thinking = override_thinking ~= nil and override_thinking or state.thinking.implementer
+
+  local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+
+  local prompt_fresh = Prompts.refine_implementation({
+    task = state.task,
+    plan = state.plan,
+    reviewer_label = refine_opts.reviewer_label,
+    review_text = refine_opts.review_text,
+    feedback_mode = refine_opts.feedback_mode,
+    user_feedback = refine_opts.user_feedback,
+    resumed = false,
+    changes = changes,
+  })
+  local prompt_resumed = Prompts.refine_implementation({
+    task = state.task,
+    plan = state.plan,
+    reviewer_label = refine_opts.reviewer_label,
+    review_text = refine_opts.review_text,
+    feedback_mode = refine_opts.feedback_mode,
+    user_feedback = refine_opts.user_feedback,
+    resumed = true,
+    changes = changes,
+  })
+
+  local res, err = Runner.run_subagent(host, ctx, {
+    role = "implementer",
+    display_name = "triad:implementer-refine (" .. model_spec .. ")",
+    model_spec = model_spec,
+    thinking = thinking,
+    audience = "general_sub",
+    prompt_id = "general",
+    mcp = state.options.include_mcp_implementer,
+    extra_system = Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
+    message = prompt_fresh,
+    message_resumed = prompt_resumed,
+    checkpoint_path = paths.implementer_checkpoint,
+    load_checkpoint = state.has_implementer_checkpoint == true,
+    save_checkpoint = true,
+  })
+  if err then
+    return nil, err
+  end
+
+  state.models.implementer = model_spec
+  state.implementation_round = (state.implementation_round or 0) + 1
+  state.latest_implementation = res.text
+  state.has_implementer_checkpoint = res.checkpoint_saved == true
+  state.failed_step = nil
+  state.last_error = nil
+  State.record_step(state, "implementer", refine_opts.step_name or "refine", model_spec, res.metrics)
+  State.write_artifact(
+    host,
+    paths,
+    state,
+    "implementation",
+    string.format("04-refinement-r%d.md", state.implementation_round),
+    res.text
+  )
+  return res, nil
+end
+
+local function run_peer_review(host, ctx, paths, state, override_model, override_thinking)
+  local model_spec = override_model or state.models.reviewer
+  local thinking = override_thinking ~= nil and override_thinking or state.thinking.reviewer
+
+  local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+  local next_round = (state.peer_review_round or 0) + 1
+
+  local res, err = Runner.run_subagent(host, ctx, {
+    role = "reviewer",
+    display_name = "triad:peer-reviewer (" .. model_spec .. ")",
+    model_spec = model_spec,
+    thinking = thinking,
+    audience = "research_sub",
+    prompt_id = "research",
+    mcp = state.options.include_mcp_reviewer,
+    extra_system = Prompts.REVIEWER_SYSTEM_ADDENDUM,
+    message = Prompts.peer_review(state.task, state.plan, state.latest_implementation, changes, next_round),
+    checkpoint_path = nil,
+    load_checkpoint = false,
+    save_checkpoint = false,
+  })
+  if err then
+    return nil, nil, err
+  end
+
+  state.models.reviewer = model_spec
+  state.peer_review_round = next_round
+  state.latest_peer_review = res.text
+  state.failed_step = nil
+  state.last_error = nil
+  State.record_step(state, "reviewer", "peer_review", model_spec, res.metrics)
+  State.write_artifact(
+    host,
+    paths,
+    state,
+    "peer_review",
+    string.format("03-peer-review-r%d.md", state.peer_review_round),
+    res.text
+  )
+  return res, changes, nil
+end
+
+local function run_senior_review(host, ctx, paths, state, override_model, override_thinking)
+  local model_spec = override_model or state.models.architect
+  local thinking = override_thinking ~= nil and override_thinking or state.thinking.architect
+
+  local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+  local next_round = (state.senior_review_round or 0) + 1
+
+  local prompt_fresh = Prompts.senior_review({
+    task = state.task,
+    plan = state.plan,
+    impl_summary = state.latest_implementation,
+    peer_review = state.latest_peer_review,
+    changes = changes,
+    round_num = next_round,
+    resumed = false,
+  })
+  local prompt_resumed = Prompts.senior_review({
+    task = state.task,
+    plan = state.plan,
+    impl_summary = state.latest_implementation,
+    peer_review = state.latest_peer_review,
+    changes = changes,
+    round_num = next_round,
+    resumed = true,
+  })
+
+  local res, err = Runner.run_subagent(host, ctx, {
+    role = "architect",
+    display_name = "triad:senior-reviewer (" .. model_spec .. ")",
+    model_spec = model_spec,
+    thinking = thinking,
+    audience = "research_sub",
+    prompt_id = "research",
+    mcp = state.options.include_mcp_architect,
+    extra_system = Prompts.ARCHITECT_SYSTEM_ADDENDUM,
+    message = prompt_fresh,
+    message_resumed = prompt_resumed,
+    checkpoint_path = paths.architect_checkpoint,
+    load_checkpoint = state.has_architect_checkpoint == true,
+    save_checkpoint = true,
+  })
+  if err then
+    return nil, nil, err
+  end
+
+  state.models.architect = model_spec
+  state.senior_review_round = next_round
+  state.latest_senior_review = res.text
+  state.has_architect_checkpoint = res.checkpoint_saved == true
+  state.failed_step = nil
+  state.last_error = nil
+  State.record_step(state, "architect", "senior_review", model_spec, res.metrics)
+  State.write_artifact(
+    host,
+    paths,
+    state,
+    "senior_review",
+    string.format("05-senior-review-r%d.md", state.senior_review_round),
+    res.text
+  )
+  return res, changes, nil
+end
+
+local function finish_initial_implementation_and_review(host, ctx, paths, state, user_notes)
+  local _, impl_err = run_implementer_initial(host, ctx, paths, state, user_notes)
+  if impl_err then
+    state.pending_user_notes = user_notes
+    return fail_step(host, paths, state, "implement_initial", impl_err)
+  end
+  state.pending_user_notes = nil
+  local _, save_err = State.save(host, paths, state)
+  if save_err then
+    return error_result(save_err)
+  end
+
+  local use_question = Format.should_use_question(host, ctx, state.options.interaction)
+
+  if state.options.auto_initial_review then
+    local _, changes, rev_err = run_peer_review(host, ctx, paths, state)
+    if rev_err then
+      return fail_step(host, paths, state, "peer_review", rev_err)
+    end
+    state.stage = STAGES.AWAITING_PEER_DECISION
+    local _, save_err2 = State.save(host, paths, state)
+    if save_err2 then
+      return error_result(save_err2)
+    end
+    return markdown_result(
+      Format.peer_review_gate(state, changes, use_question),
+      "peer review #" .. tostring(state.peer_review_round)
+    )
+  end
+
+  local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+  state.stage = STAGES.AWAITING_PEER_DECISION
+  local _, save_err3 = State.save(host, paths, state)
+  if save_err3 then
+    return error_result(save_err3)
+  end
+  return markdown_result(
+    Format.peer_review_gate(state, changes, use_question),
+    "implemented (r" .. tostring(state.implementation_round) .. ")"
+  )
+end
+
+--- Start a new 3-model Triad workflow.
+function M.start(host, base_cfg, input, ctx)
+  input = input or {}
+  local task = trim(input.task)
+  if not task then
+    return error_result("task is required and must be a non-empty description of the feature or bug fix")
+  end
+
+  local cfg, cfg_err = Config.resolve_run_config(base_cfg, input)
+  if cfg_err then
+    return error_result(cfg_err)
+  end
+
+  local resolved, val_err = Runner.validate_models(host, ctx, {
+    architect = cfg.architect_model,
+    implementer = cfg.implementer_model,
+    reviewer = cfg.reviewer_model,
+  })
+  if val_err then
+    return error_result(val_err)
+  end
+
+  local dir, dir_err = State.storage_dir(host, ctx)
+  if dir_err then
+    return error_result(dir_err)
+  end
+  local paths = State.paths(host, dir)
+  State.clear_checkpoints(host, paths)
+
+  local baseline = Git.capture_baseline(host)
+  local state = State.new_run({
+    task = task,
+    models = {
+      architect = resolved.architect.spec,
+      implementer = resolved.implementer.spec,
+      reviewer = resolved.reviewer.spec,
+    },
+    thinking = {
+      architect = cfg.architect_thinking,
+      implementer = cfg.implementer_thinking,
+      reviewer = cfg.reviewer_thinking,
+    },
+    options = {
+      interaction = cfg.interaction,
+      pause_after_plan = cfg.pause_after_plan,
+      auto_initial_review = cfg.auto_initial_review,
+      include_mcp_architect = cfg.include_mcp_architect,
+      include_mcp_implementer = cfg.include_mcp_implementer,
+      include_mcp_reviewer = cfg.include_mcp_reviewer,
+      max_diff_bytes = cfg.max_diff_bytes,
+      save_artifacts_dir = cfg.save_artifacts_dir,
+    },
+    baseline = baseline,
+  })
+  state.extra_context = trim(input.extra_context)
+
+  local _, save_err = State.save(host, paths, state)
+  if save_err then
+    return error_result(save_err)
+  end
+
+  local _, plan_err = run_architect_plan(host, ctx, paths, state, state.extra_context)
+  if plan_err then
+    return fail_step(host, paths, state, "research_plan", plan_err)
+  end
+
+  if state.options.pause_after_plan then
+    state.stage = STAGES.AWAITING_PLAN_APPROVAL
+    local _, save_plan_err = State.save(host, paths, state)
+    if save_plan_err then
+      return error_result(save_plan_err)
+    end
+    local use_question = Format.should_use_question(host, ctx, state.options.interaction)
+    return markdown_result(Format.plan_gate(state, use_question), "plan ready")
+  end
+
+  local _, save_plan_err = State.save(host, paths, state)
+  if save_plan_err then
+    return error_result(save_plan_err)
+  end
+
+  return finish_initial_implementation_and_review(host, ctx, paths, state, nil)
+end
+
+local function execute_refine_flow(host, ctx, paths, state, opts)
+  -- opts: { reviewer_kind, follow_up, feedback_mode, user_feedback, override_model, override_thinking }
+  local is_senior = opts.reviewer_kind == "senior"
+  local review_text = is_senior and state.latest_senior_review or state.latest_peer_review
+  local reviewer_label = is_senior and "Senior Reviewer (Model 1)" or "Peer Reviewer (Model 3)"
+
+  local step_key = "refine_final"
+  if opts.follow_up == "senior_review" then
+    step_key = is_senior and "refine_for_re_senior" or "refine_for_senior"
+  elseif opts.follow_up == "peer_review" then
+    step_key = "refine_for_peer"
+  end
+
+  state.pending_refine = {
+    reviewer_kind = opts.reviewer_kind,
+    follow_up = opts.follow_up,
+    feedback_mode = opts.feedback_mode,
+    user_feedback = opts.user_feedback,
+  }
+
+  local _, ref_err = run_implementer_refine(host, ctx, paths, state, {
+    reviewer_label = reviewer_label,
+    review_text = review_text,
+    feedback_mode = opts.feedback_mode,
+    user_feedback = opts.user_feedback,
+    step_name = step_key,
+  }, opts.override_model, opts.override_thinking)
+  if ref_err then
+    return fail_step(host, paths, state, step_key, ref_err)
+  end
+
+  state.pending_refine = nil
+  local _, save_mid_err = State.save(host, paths, state)
+  if save_mid_err then
+    return error_result(save_mid_err)
+  end
+
+  local use_question = Format.should_use_question(host, ctx, state.options.interaction)
+
+  if opts.follow_up == "senior_review" then
+    local _, changes, rev_err = run_senior_review(host, ctx, paths, state)
+    if rev_err then
+      return fail_step(host, paths, state, "senior_review", rev_err)
+    end
+    state.stage = STAGES.AWAITING_SENIOR_DECISION
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    return markdown_result(
+      Format.senior_review_gate(state, changes, use_question),
+      "senior review #" .. tostring(state.senior_review_round)
+    )
+  elseif opts.follow_up == "peer_review" then
+    local _, changes, rev_err = run_peer_review(host, ctx, paths, state)
+    if rev_err then
+      return fail_step(host, paths, state, "peer_review", rev_err)
+    end
+    state.stage = STAGES.AWAITING_PEER_DECISION
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    return markdown_result(
+      Format.peer_review_gate(state, changes, use_question),
+      "peer review #" .. tostring(state.peer_review_round)
+    )
+  else
+    local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+    state.stage = STAGES.AWAITING_FINAL_CONFIRM
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    return markdown_result(
+      Format.final_confirm(state, changes, use_question),
+      "refined (r" .. tostring(state.implementation_round) .. ")"
+    )
+  end
+end
+
+--- Advance the active Triad workflow according to the user's decision.
+function M.step(host, _base_cfg, input, ctx)
+  input = input or {}
+  local action = trim(input.action)
+  if not action then
+    return error_result("action is required")
+  end
+
+  local dir, dir_err = State.storage_dir(host, ctx)
+  if dir_err then
+    return error_result(dir_err)
+  end
+  local paths = State.paths(host, dir)
+
+  local state, load_err = State.load(host, paths)
+  if load_err then
+    return error_result(load_err)
+  end
+  if not state then
+    return error_result("no active Triad workflow found in this session; call `triad_start` first")
+  end
+
+  local override_model = trim(input.model)
+  if override_model then
+    local info, val_err = Runner.validate_single_model(host, ctx, "model override", override_model)
+    if val_err then
+      return error_result(val_err)
+    end
+    override_model = info.spec
+  end
+  local override_thinking = trim(input.thinking)
+
+  local use_question = Format.should_use_question(host, ctx, state.options.interaction)
+
+  if action == "complete" then
+    state.stage = STAGES.COMPLETED
+    state.failed_step = nil
+    state.last_error = nil
+    state.pending_refine = nil
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+    return markdown_result(Format.completed(state, changes), "completed")
+  end
+
+  if action == "cancel" then
+    state.stage = STAGES.CANCELLED
+    state.pending_refine = nil
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    return markdown_result(
+      "# Triad Workflow Cancelled\n- **Run ID:** `" .. state.run_id .. "`\n- Workspace files were left untouched.",
+      "cancelled"
+    )
+  end
+
+  if action == "retry" then
+    if state.stage ~= STAGES.FAILED or not state.failed_step then
+      return error_result(
+        'nothing to retry: current stage is "' .. tostring(state.stage) .. '"'
+      )
+    end
+    local failed = state.failed_step
+    if failed == "research_plan" then
+      local _, plan_err = run_architect_plan(host, ctx, paths, state, state.extra_context, override_model, override_thinking)
+      if plan_err then
+        return fail_step(host, paths, state, "research_plan", plan_err)
+      end
+      if state.options.pause_after_plan then
+        state.stage = STAGES.AWAITING_PLAN_APPROVAL
+        local _, save_err = State.save(host, paths, state)
+        if save_err then
+          return error_result(save_err)
+        end
+        return markdown_result(Format.plan_gate(state, use_question), "plan ready")
+      end
+      local _, save_err = State.save(host, paths, state)
+      if save_err then
+        return error_result(save_err)
+      end
+      return finish_initial_implementation_and_review(host, ctx, paths, state, nil)
+    elseif failed == "revise_plan" then
+      local fb = state.pending_plan_feedback or trim(input.user_feedback)
+      if not fb then
+        return error_result("cannot retry revise_plan without user_feedback")
+      end
+      local _, rev_err = run_architect_revise_plan(host, ctx, paths, state, fb, override_model, override_thinking)
+      if rev_err then
+        return fail_step(host, paths, state, "revise_plan", rev_err)
+      end
+      state.pending_plan_feedback = nil
+      state.stage = STAGES.AWAITING_PLAN_APPROVAL
+      local _, save_err = State.save(host, paths, state)
+      if save_err then
+        return error_result(save_err)
+      end
+      return markdown_result(Format.plan_gate(state, use_question), "plan rev " .. tostring(state.plan_revision))
+    elseif failed == "implement_initial" then
+      return finish_initial_implementation_and_review(host, ctx, paths, state, state.pending_user_notes)
+    elseif failed == "peer_review" then
+      local _, changes, rev_err = run_peer_review(host, ctx, paths, state, override_model, override_thinking)
+      if rev_err then
+        return fail_step(host, paths, state, "peer_review", rev_err)
+      end
+      state.stage = STAGES.AWAITING_PEER_DECISION
+      local _, save_err = State.save(host, paths, state)
+      if save_err then
+        return error_result(save_err)
+      end
+      return markdown_result(
+        Format.peer_review_gate(state, changes, use_question),
+        "peer review #" .. tostring(state.peer_review_round)
+      )
+    elseif failed == "senior_review" then
+      local _, changes, rev_err = run_senior_review(host, ctx, paths, state, override_model, override_thinking)
+      if rev_err then
+        return fail_step(host, paths, state, "senior_review", rev_err)
+      end
+      state.stage = STAGES.AWAITING_SENIOR_DECISION
+      local _, save_err = State.save(host, paths, state)
+      if save_err then
+        return error_result(save_err)
+      end
+      return markdown_result(
+        Format.senior_review_gate(state, changes, use_question),
+        "senior review #" .. tostring(state.senior_review_round)
+      )
+    elseif failed == "refine_for_senior" or failed == "refine_for_peer" or failed == "refine_final" or failed == "refine_for_re_senior" then
+      local pr = state.pending_refine
+      if not pr then
+        return error_result("missing saved refinement parameters for retry; re-submit your desired triad_step action")
+      end
+      return execute_refine_flow(host, ctx, paths, state, {
+        reviewer_kind = pr.reviewer_kind,
+        follow_up = pr.follow_up,
+        feedback_mode = pr.feedback_mode,
+        user_feedback = pr.user_feedback,
+        override_model = override_model,
+        override_thinking = override_thinking,
+      })
+    else
+      return error_result('unknown failed step "' .. tostring(failed) .. '"')
+    end
+  end
+
+  if state.stage == STAGES.CANCELLED then
+    return error_result("workflow was cancelled; call `triad_start` to begin a new run")
+  end
+
+  if action == "approve_plan" then
+    if state.stage ~= STAGES.AWAITING_PLAN_APPROVAL then
+      return error_result('approve_plan is only valid when awaiting_plan_approval (current stage: "' .. tostring(state.stage) .. '")')
+    end
+    return finish_initial_implementation_and_review(host, ctx, paths, state, trim(input.user_feedback))
+  end
+
+  if action == "revise_plan" then
+    if state.stage ~= STAGES.AWAITING_PLAN_APPROVAL then
+      return error_result('revise_plan is only valid when awaiting_plan_approval (current stage: "' .. tostring(state.stage) .. '")')
+    end
+    local fb = trim(input.user_feedback)
+    if not fb then
+      return error_result("user_feedback is required for revise_plan")
+    end
+    state.pending_plan_feedback = fb
+    local _, rev_err = run_architect_revise_plan(host, ctx, paths, state, fb, override_model, override_thinking)
+    if rev_err then
+      return fail_step(host, paths, state, "revise_plan", rev_err)
+    end
+    state.pending_plan_feedback = nil
+    state.stage = STAGES.AWAITING_PLAN_APPROVAL
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    return markdown_result(Format.plan_gate(state, use_question), "plan rev " .. tostring(state.plan_revision))
+  end
+
+  if action == "peer_review" then
+    if state.implementation_round < 1 then
+      return error_result("cannot run peer_review before Model 2 has implemented the plan")
+    end
+    local _, changes, rev_err = run_peer_review(host, ctx, paths, state, override_model, override_thinking)
+    if rev_err then
+      return fail_step(host, paths, state, "peer_review", rev_err)
+    end
+    state.stage = STAGES.AWAITING_PEER_DECISION
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    return markdown_result(
+      Format.peer_review_gate(state, changes, use_question),
+      "peer review #" .. tostring(state.peer_review_round)
+    )
+  end
+
+  if action == "senior_review" then
+    if state.implementation_round < 1 then
+      return error_result("cannot run senior_review before Model 2 has implemented the plan")
+    end
+    local _, changes, rev_err = run_senior_review(host, ctx, paths, state, override_model, override_thinking)
+    if rev_err then
+      return fail_step(host, paths, state, "senior_review", rev_err)
+    end
+    state.stage = STAGES.AWAITING_SENIOR_DECISION
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    return markdown_result(
+      Format.senior_review_gate(state, changes, use_question),
+      "senior review #" .. tostring(state.senior_review_round)
+    )
+  end
+
+  if action == "refine_and_senior_review" then
+    if state.implementation_round < 1 then
+      return error_result("cannot refine before Model 2 has completed initial implementation")
+    end
+    local mode, user_text, fb_err = resolve_feedback(input, state.latest_peer_review, "peer")
+    if fb_err then
+      return error_result(fb_err)
+    end
+    return execute_refine_flow(host, ctx, paths, state, {
+      reviewer_kind = "peer",
+      follow_up = "senior_review",
+      feedback_mode = mode,
+      user_feedback = user_text,
+      override_model = override_model,
+      override_thinking = override_thinking,
+    })
+  end
+
+  if action == "refine_and_peer_review" then
+    if state.implementation_round < 1 then
+      return error_result("cannot refine before Model 2 has completed initial implementation")
+    end
+    local mode, user_text, fb_err = resolve_feedback(input, state.latest_peer_review, "peer")
+    if fb_err then
+      return error_result(fb_err)
+    end
+    return execute_refine_flow(host, ctx, paths, state, {
+      reviewer_kind = "peer",
+      follow_up = "peer_review",
+      feedback_mode = mode,
+      user_feedback = user_text,
+      override_model = override_model,
+      override_thinking = override_thinking,
+    })
+  end
+
+  if action == "refine_final" then
+    if state.implementation_round < 1 then
+      return error_result("cannot refine before Model 2 has completed initial implementation")
+    end
+    local reviewer_kind = (state.latest_senior_review and state.latest_senior_review ~= "") and "senior" or "peer"
+    local saved_review = reviewer_kind == "senior" and state.latest_senior_review or state.latest_peer_review
+    local mode, user_text, fb_err = resolve_feedback(input, saved_review, reviewer_kind)
+    if fb_err then
+      return error_result(fb_err)
+    end
+    return execute_refine_flow(host, ctx, paths, state, {
+      reviewer_kind = reviewer_kind,
+      follow_up = nil,
+      feedback_mode = mode,
+      user_feedback = user_text,
+      override_model = override_model,
+      override_thinking = override_thinking,
+    })
+  end
+
+  if action == "refine_and_re_senior_review" then
+    if state.implementation_round < 1 then
+      return error_result("cannot refine before Model 2 has completed initial implementation")
+    end
+    local mode, user_text, fb_err = resolve_feedback(input, state.latest_senior_review, "senior")
+    if fb_err then
+      return error_result(fb_err)
+    end
+    return execute_refine_flow(host, ctx, paths, state, {
+      reviewer_kind = "senior",
+      follow_up = "senior_review",
+      feedback_mode = mode,
+      user_feedback = user_text,
+      override_model = override_model,
+      override_thinking = override_thinking,
+    })
+  end
+
+  return error_result(
+    'unknown action "'
+      .. action
+      .. '". Valid actions: approve_plan, revise_plan, refine_and_senior_review, refine_and_peer_review, '
+      .. "senior_review, peer_review, refine_final, refine_and_re_senior_review, retry, complete, cancel"
+  )
+end
+
+--- Inspect active workflow state or read a saved verbatim artifact.
+function M.status(host, input, ctx)
+  input = input or {}
+  local dir, dir_err = State.storage_dir(host, ctx, { create = false })
+  if dir_err then
+    return error_result(dir_err)
+  end
+  local paths = State.paths(host, dir)
+
+  local state, load_err = State.load(host, paths)
+  if load_err then
+    return error_result(load_err)
+  end
+  if not state then
+    return markdown_result("No active Triad workflow in this session. Start one with `triad_start`.", "idle")
+  end
+
+  local artifact = trim(input.artifact)
+  if artifact then
+    local map = {
+      plan = state.plan,
+      implementation = state.latest_implementation,
+      peer_review = state.latest_peer_review,
+      senior_review = state.latest_senior_review,
+    }
+    if map[artifact] == nil then
+      return error_result(
+        'artifact "' .. artifact .. '" is not available (valid keys: plan, implementation, peer_review, senior_review)'
+      )
+    end
+    return markdown_result(map[artifact], artifact)
+  end
+
+  return markdown_result(Format.status(state), state.stage or "active")
+end
+
+return M

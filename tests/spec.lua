@@ -1,0 +1,1122 @@
+-- Comprehensive unit & integration tests for maki-triad.
+-- Run with: lua5.4 tests/spec.lua
+
+package.path = "./lua/?.lua;./lua/?/init.lua;" .. package.path
+
+local Config = require("maki_triad.config")
+local Git = require("maki_triad.git")
+local Triad = require("maki_triad")
+
+-- Minimal pure-Lua JSON encoder/decoder for the fake Maki host in tests.
+local Json = {}
+
+local function escape_str(s)
+  local map = {
+    ['"'] = '\\"',
+    ["\\"] = "\\\\",
+    ["\b"] = "\\b",
+    ["\f"] = "\\f",
+    ["\n"] = "\\n",
+    ["\r"] = "\\r",
+    ["\t"] = "\\t",
+  }
+  return '"'
+    .. s:gsub('[%z\1-\31\\"]', function(c)
+      return map[c] or string.format("\\u%04x", c:byte())
+    end)
+    .. '"'
+end
+
+local function is_array(t)
+  local max_i = 0
+  local count = 0
+  for k in pairs(t) do
+    if type(k) ~= "number" or k <= 0 or math.floor(k) ~= k then
+      return false
+    end
+    if k > max_i then
+      max_i = k
+    end
+    count = count + 1
+  end
+  return count > 0 and max_i == count
+end
+
+function Json.encode(v)
+  local ty = type(v)
+  if ty == "nil" then
+    return "null"
+  elseif ty == "boolean" then
+    return v and "true" or "false"
+  elseif ty == "number" then
+    return tostring(v)
+  elseif ty == "string" then
+    return escape_str(v)
+  elseif ty == "table" then
+    if is_array(v) then
+      local out = {}
+      for i = 1, #v do
+        out[i] = Json.encode(v[i])
+      end
+      return "[" .. table.concat(out, ",") .. "]"
+    else
+      local out = {}
+      for k, val in pairs(v) do
+        if type(k) == "string" then
+          table.insert(out, escape_str(k) .. ":" .. Json.encode(val))
+        end
+      end
+      return "{" .. table.concat(out, ",") .. "}"
+    end
+  end
+  return nil, "unsupported json type: " .. ty
+end
+
+function Json.decode(str)
+  local i = 1
+  local len = #str
+
+  local function skip_ws()
+    while i <= len do
+      local c = str:sub(i, i)
+      if c == " " or c == "\t" or c == "\n" or c == "\r" then
+        i = i + 1
+      else
+        break
+      end
+    end
+  end
+
+  local parse_value
+
+  local function parse_string()
+    i = i + 1 -- skip opening quote
+    local out = {}
+    while i <= len do
+      local c = str:sub(i, i)
+      if c == '"' then
+        i = i + 1
+        return table.concat(out)
+      elseif c == "\\" then
+        i = i + 1
+        local esc = str:sub(i, i)
+        local map = {
+          ['"'] = '"',
+          ["\\"] = "\\",
+          ["/"] = "/",
+          b = "\b",
+          f = "\f",
+          n = "\n",
+          r = "\r",
+          t = "\t",
+        }
+        if map[esc] then
+          table.insert(out, map[esc])
+          i = i + 1
+        elseif esc == "u" then
+          local hex = str:sub(i + 1, i + 4)
+          local code = tonumber(hex, 16) or 63
+          table.insert(out, code < 128 and string.char(code) or "?")
+          i = i + 5
+        else
+          error("invalid escape: " .. tostring(esc))
+        end
+      else
+        table.insert(out, c)
+        i = i + 1
+      end
+    end
+    error("unterminated string")
+  end
+
+  local function parse_number()
+    local start = i
+    while i <= len and str:sub(i, i):match("[%d%.eE%+%-]") do
+      i = i + 1
+    end
+    return tonumber(str:sub(start, i - 1))
+  end
+
+  local function parse_array()
+    i = i + 1 -- skip [
+    local arr = {}
+    skip_ws()
+    if str:sub(i, i) == "]" then
+      i = i + 1
+      return arr
+    end
+    while true do
+      skip_ws()
+      table.insert(arr, parse_value())
+      skip_ws()
+      local c = str:sub(i, i)
+      if c == "]" then
+        i = i + 1
+        return arr
+      elseif c == "," then
+        i = i + 1
+      else
+        error("expected , or ] at " .. i)
+      end
+    end
+  end
+
+  local function parse_object()
+    i = i + 1 -- skip {
+    local obj = {}
+    skip_ws()
+    if str:sub(i, i) == "}" then
+      i = i + 1
+      return obj
+    end
+    while true do
+      skip_ws()
+      local k = parse_string()
+      skip_ws()
+      assert(str:sub(i, i) == ":", "expected : at " .. i)
+      i = i + 1
+      skip_ws()
+      obj[k] = parse_value()
+      skip_ws()
+      local c = str:sub(i, i)
+      if c == "}" then
+        i = i + 1
+        return obj
+      elseif c == "," then
+        i = i + 1
+      else
+        error("expected , or } at " .. i)
+      end
+    end
+  end
+
+  parse_value = function()
+    skip_ws()
+    local c = str:sub(i, i)
+    if c == '"' then
+      return parse_string()
+    elseif c == "{" then
+      return parse_object()
+    elseif c == "[" then
+      return parse_array()
+    elseif str:sub(i, i + 3) == "true" then
+      i = i + 4
+      return true
+    elseif str:sub(i, i + 4) == "false" then
+      i = i + 5
+      return false
+    elseif str:sub(i, i + 3) == "null" then
+      i = i + 4
+      return nil
+    else
+      return parse_number()
+    end
+  end
+
+  local ok, val = pcall(parse_value)
+  if not ok then
+    return nil, tostring(val)
+  end
+  return val, nil
+end
+
+-- Simple test harness.
+local passed, failed = 0, 0
+
+local function assert_eq(actual, expected, msg)
+  if actual ~= expected then
+    error(
+      string.format(
+        "%s\n  expected: %s\n  actual:   %s",
+        msg or "assertion failed",
+        tostring(expected),
+        tostring(actual)
+      ),
+      2
+    )
+  end
+end
+
+local function assert_contains(haystack, needle, msg)
+  if type(haystack) ~= "string" or not haystack:find(needle, 1, true) then
+    error(
+      string.format(
+        "%s\n  expected substring: %s\n  in: %s",
+        msg or "substring assertion failed",
+        tostring(needle),
+        tostring(haystack)
+      ),
+      2
+    )
+  end
+end
+
+local function assert_not_contains(haystack, needle, msg)
+  if type(haystack) == "string" and haystack:find(needle, 1, true) then
+    error(
+      string.format(
+        "%s\n  unexpected substring: %s",
+        msg or "negative substring assertion failed",
+        tostring(needle)
+      ),
+      2
+    )
+  end
+end
+
+local function case(name, fn)
+  local ok, err = pcall(fn)
+  if ok then
+    passed = passed + 1
+    print("  PASS  " .. name)
+  else
+    failed = failed + 1
+    print("  FAIL  " .. name)
+    print("        " .. tostring(err))
+  end
+end
+
+--- Build a realistic fake Maki host matching maki-lua's API surface.
+local function make_fake_host(opts)
+  opts = opts or {}
+  local files = {}
+  local tools = {}
+  local hints = {}
+  local logs = {}
+  local session_calls = {}
+  local registered_options_count = 0
+  local jobs = {}
+  local next_job = 1
+  local allowed_specs = opts.allowed_specs or {
+    ["mistral/mistral-large-latest"] = { provider = "mistral", id = "mistral-large-latest", tier = "strong" },
+    ["deepseek/deepseek-chat"] = { provider = "deepseek", id = "deepseek-chat", tier = "medium" },
+    ["google/gemini-2.5-flash"] = { provider = "google", id = "gemini-2.5-flash", tier = "weak" },
+    ["openai/gpt-5.4"] = { provider = "openai", id = "gpt-5.4", tier = "strong" },
+    ["mistral/devstral-small"] = { provider = "mistral", id = "devstral-small", tier = "medium" },
+  }
+
+  -- Seed optional workspace files (e.g., new untracked files).
+  if opts.files then
+    for k, v in pairs(opts.files) do
+      files[k] = v
+    end
+  end
+
+  local git_state = opts.git_state or {
+    is_git = true,
+    head = "abc123def",
+    status = " M src/auth.rs\n?? src/pkce.rs\n",
+    diff_stat = " src/auth.rs | 25 +++++++++++++++++++++++++",
+    diff = "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,2 +1,4 @@\n+fn rotate_token() {}\n",
+  }
+
+  local callable_has_question = opts.has_question ~= false
+  local response_fn = opts.on_prompt
+    or function(call)
+      if call.name:find("architect-revise", 1, true) then
+        return { text = "REVISED PLAN: Updated outline for " .. call.model_spec, stats = { turns = 2, tool_calls = 3 } }
+      elseif call.name:find("architect", 1, true) then
+        return { text = "PLAN_V1: Touch src/auth.rs and src/pkce.rs; run cargo test.", stats = { turns = 3, tool_calls = 6 } }
+      elseif call.name:find("implementer-refine", 1, true) then
+        return { text = "REFINED_IMPL: Fixed all requested items and tests pass.", stats = { turns = 2, tool_calls = 4 } }
+      elseif call.name:find("implementer", 1, true) then
+        return { text = "INITIAL_IMPL: Implemented PKCE rotation in src/auth.rs and src/pkce.rs.", stats = { turns = 4, tool_calls = 9 } }
+      elseif call.name:find("peer-reviewer", 1, true) then
+        return { text = "PEER_REVIEW_VERBATIM: NEEDS_CHANGES - check expiry edge case at src/auth.rs:42.", stats = { turns = 2, tool_calls = 3 } }
+      elseif call.name:find("senior-reviewer", 1, true) then
+        return { text = "SENIOR_REVIEW_VERBATIM: NEEDS_CHANGES - ensure constant-time compare at src/pkce.rs:18.", stats = { turns = 2, tool_calls = 4 } }
+      end
+      return { text = "OK", stats = { turns = 1, tool_calls = 0 } }
+    end
+
+  local host = {
+    _files = files,
+    _tools = tools,
+    _hints = hints,
+    _logs = logs,
+    _calls = session_calls,
+    _git_state = git_state,
+    _set_has_question = function(v)
+      callable_has_question = v
+    end,
+    _set_on_prompt = function(fn)
+      response_fn = fn
+    end,
+  }
+
+  host.log = {
+    debug = function(m)
+      table.insert(logs, { level = "debug", msg = m })
+    end,
+    info = function(m)
+      table.insert(logs, { level = "info", msg = m })
+    end,
+    warn = function(m)
+      table.insert(logs, { level = "warn", msg = m })
+    end,
+    error = function(m)
+      table.insert(logs, { level = "error", msg = m })
+    end,
+  }
+
+  host.json = {
+    encode = Json.encode,
+    decode = Json.decode,
+  }
+
+  host.uv = {
+    cwd = function()
+      return "/repo"
+    end,
+  }
+
+  host.env = {
+    state_dir = function()
+      return "/state"
+    end,
+  }
+
+  host.session = {
+    data_dir = function(o)
+      return "/state/sessions/data/" .. tostring(o and o.session or "s1") .. "/maki-triad", nil
+    end,
+  }
+
+  host.fs = {
+    joinpath = function(...)
+      local parts = { ... }
+      local cleaned = {}
+      for idx, p in ipairs(parts) do
+        if idx > 1 then
+          p = p:gsub("^/+", "")
+        end
+        p = p:gsub("/+$", "")
+        table.insert(cleaned, p)
+      end
+      return table.concat(cleaned, "/")
+    end,
+    mkdir = function(_path, _o)
+      return true, nil
+    end,
+    atomic_write = function(path, content)
+      files[path] = content
+      return true, nil
+    end,
+    write = function(path, content)
+      files[path] = content
+      return true, nil
+    end,
+    read = function(path)
+      if files[path] == nil then
+        return nil, "ENOENT: " .. path
+      end
+      return files[path], nil
+    end,
+    metadata = function(path)
+      if files[path] == nil then
+        return nil
+      end
+      return { size = #files[path], mtime = os.time() }
+    end,
+    rm = function(path, _o)
+      files[path] = nil
+      return true, nil
+    end,
+  }
+
+  host.fn = {
+    jobstart = function(argv)
+      local id = next_job
+      next_job = next_job + 1
+      local cmd = table.concat(argv, " ")
+      local out = { stdout = "", stderr = "", exit_code = 0 }
+      if cmd == "git rev-parse --is-inside-work-tree" then
+        if git_state.is_git then
+          out.stdout = "true\n"
+        else
+          out.exit_code = 128
+        end
+      elseif cmd == "git rev-parse --verify HEAD" then
+        if git_state.head then
+          out.stdout = git_state.head .. "\n"
+        else
+          out.exit_code = 128
+        end
+      elseif cmd == "git status --porcelain=v1 -uall" then
+        out.stdout = git_state.status or ""
+      elseif cmd:match("^git diff %-%-stat") then
+        out.stdout = git_state.diff_stat or ""
+      elseif cmd:match("^git diff %-%-no%-color") then
+        out.stdout = git_state.diff or ""
+      elseif cmd:match("^git diff %-%-cached") then
+        out.stdout = git_state.cached_diff or ""
+      end
+      jobs[id] = out
+      return id, nil
+    end,
+    jobwait = function(id)
+      local res = jobs[id]
+      jobs[id] = nil
+      return res, nil
+    end,
+    jobstop = function(id)
+      jobs[id] = nil
+    end,
+  }
+
+  host.api = {
+    register_options = function(specs)
+      registered_options_count = registered_options_count + 1
+      if registered_options_count > 1 then
+        error("register_options: called more than once", 0)
+      end
+      local merged = {}
+      for k, s in pairs(specs) do
+        if opts.plugin_opts and opts.plugin_opts[k] ~= nil then
+          merged[k] = opts.plugin_opts[k]
+        elseif s.default ~= nil then
+          merged[k] = s.default
+        end
+      end
+      return merged
+    end,
+    register_tool = function(spec)
+      assert(type(spec.name) == "string" and spec.name ~= "", "register_tool: missing name")
+      assert(type(spec.description) == "string" and spec.description ~= "", "register_tool: missing description")
+      assert(type(spec.handler) == "function", "register_tool: missing handler")
+      assert(type(spec.schema) == "table", "register_tool: missing schema")
+      assert(spec.schema.type == "object", "register_tool: root schema type must be object")
+      local props = spec.schema.properties
+      assert(type(props) == "table" and not is_array(props), "object schema missing properties")
+      for pname, pdef in pairs(props) do
+        assert(type(pname) == "string", "object schema missing properties")
+        assert(type(pdef) == "table" and type(pdef.type) == "string", "invalid property schema: " .. tostring(pname))
+        if pdef.enum ~= nil then
+          assert(type(pdef.enum) == "table" and is_array(pdef.enum), "enum must be an array: " .. pname)
+        end
+      end
+      if spec.schema.required ~= nil then
+        assert(type(spec.schema.required) == "table" and is_array(spec.schema.required), "required must be an array")
+        for _, req in ipairs(spec.schema.required) do
+          assert(props[req] ~= nil, "required field missing from properties: " .. tostring(req))
+        end
+      end
+      tools[spec.name] = spec
+    end,
+    register_prompt_hint = function(spec)
+      assert(type(spec.slot) == "string" and spec.slot ~= "", "register_prompt_hint: slot is required")
+      assert(type(spec.content) == "string" and spec.content ~= "", "register_prompt_hint: content is required")
+      table.insert(hints, spec)
+    end,
+  }
+
+  host.agent = {
+    resolve_model = function(_ctx, o)
+      local spec = o and o.spec
+      local entry = allowed_specs[spec]
+      if not entry then
+        return nil, "unknown or disallowed model: " .. tostring(spec)
+      end
+      return {
+        spec = spec,
+        id = entry.id,
+        provider = entry.provider,
+        tier = entry.tier,
+      }, nil
+    end,
+    tools = function(_ctx, o)
+      if o.audience == "research_sub" then
+        return { { name = "read" }, { name = "grep" }, { name = "index" }, { name = "glob" } }, nil
+      end
+      return { { name = "read" }, { name = "edit" }, { name = "write" }, { name = "bash" } }, nil
+    end,
+    system_prompt = function(_ctx, o)
+      return "BASE_SYSTEM(" .. tostring(o.prompt_id) .. ")", nil
+    end,
+    callable_tools = function(_ctx)
+      local list = {
+        { name = "read", source = "native" },
+        { name = "triad_start", source = "native" },
+        { name = "triad_step", source = "native" },
+      }
+      if callable_has_question then
+        table.insert(list, { name = "question", source = "local" })
+      end
+      return list, nil
+    end,
+    load_checkpoint = function(path)
+      local raw = files[path]
+      if not raw then
+        return nil, "missing checkpoint"
+      end
+      local decoded = Json.decode(raw)
+      if not decoded or not decoded.messages then
+        return nil, "corrupt checkpoint"
+      end
+      return decoded, nil
+    end,
+    session = function(_ctx, s_opts)
+      local save_path = nil
+      local closed = false
+      local history_msgs = {}
+      if s_opts.checkpoint and s_opts.checkpoint.messages then
+        for _, m in ipairs(s_opts.checkpoint.messages) do
+          table.insert(history_msgs, m)
+        end
+      end
+
+      local sess_id = "sub-" .. tostring(#session_calls + 1)
+      local sess = {}
+      function sess:id()
+        return sess_id
+      end
+      function sess:save_to(path)
+        save_path = path
+        if #history_msgs > 0 then
+          files[save_path] = Json.encode({ messages = history_msgs })
+        end
+        return true, nil
+      end
+      function sess:prompt(message)
+        local call = {
+          id = sess_id,
+          name = s_opts.name,
+          model_spec = s_opts.model_spec,
+          audience = s_opts.audience,
+          thinking = s_opts.thinking,
+          mcp = s_opts.mcp,
+          resumed = s_opts.checkpoint ~= nil,
+          prior_turns = #history_msgs,
+          message = message,
+          system = s_opts.system,
+          closed = false,
+        }
+        table.insert(session_calls, call)
+        local res, err = response_fn(call)
+        if err then
+          return res, err
+        end
+        table.insert(history_msgs, { role = "user", text = message })
+        table.insert(history_msgs, { role = "assistant", text = res.text })
+        if save_path then
+          files[save_path] = Json.encode({ messages = history_msgs })
+        end
+        return {
+          text = res.text,
+          input_tokens = res.input_tokens or 1200,
+          output_tokens = res.output_tokens or 400,
+          duration_ms = res.duration_ms or 1500,
+          stats = res.stats or { turns = 1, tool_calls = 1, failed_tool_calls = 0 },
+        }, nil
+      end
+      function sess:close()
+        closed = true
+        if #session_calls > 0 then
+          session_calls[#session_calls].closed = true
+        end
+      end
+      return sess, nil
+    end,
+  }
+
+  local ctx = {
+    session_id = function()
+      return "acp-sess-1"
+    end,
+    cancelled = function()
+      return false
+    end,
+  }
+
+  return host, ctx
+end
+
+print("Running maki-triad test suite...")
+
+case("config_normalizes_flat_and_nested_options", function()
+  local cfg, err = Config.normalize({
+    models = {
+      architect = "mistral/mistral-large-latest",
+      implementer = "deepseek/deepseek-chat",
+      reviewer = "google/gemini-2.5-flash",
+    },
+    thinking = {
+      architect = "high",
+      implementer = "4096",
+    },
+    interaction = "auto",
+    pause_after_plan = true,
+  })
+  assert_eq(err, nil)
+  assert_eq(cfg.architect_model, "mistral/mistral-large-latest")
+  assert_eq(cfg.implementer_model, "deepseek/deepseek-chat")
+  assert_eq(cfg.reviewer_model, "google/gemini-2.5-flash")
+  assert_eq(cfg.architect_thinking, "high")
+  assert_eq(cfg.implementer_thinking, 4096)
+  assert_eq(cfg.pause_after_plan, true)
+
+  local _, bad_err = Config.normalize({ interaction = "popup" })
+  assert_contains(bad_err, "invalid interaction")
+
+  local _, small_err = Config.normalize({ max_diff_bytes = 512 })
+  assert_contains(small_err, "max_diff_bytes")
+end)
+
+case("setup_registers_tools_via_register_options_and_is_idempotent", function()
+  local host = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+  })
+  local cfg1 = Triad.setup(nil, host)
+  assert_eq(cfg1.architect_model, "mistral/mistral-large-latest")
+  assert(host._tools.triad_start ~= nil, "triad_start registered")
+  assert(host._tools.triad_step ~= nil, "triad_step registered")
+  assert(host._tools.triad_status ~= nil, "triad_status registered")
+  assert_eq(host._tools.triad_start.timeout, false)
+  assert_eq(host._tools.triad_step.timeout, false)
+  assert_eq(host._tools.triad_start.audiences[1], "main")
+  assert_eq(#host._hints, 1)
+
+  -- Second setup call merges overrides without calling register_options again.
+  local cfg2 = Triad.setup({ pause_after_plan = true }, host)
+  assert_eq(cfg2.pause_after_plan, true)
+  assert_eq(cfg2.architect_model, "mistral/mistral-large-latest")
+end)
+
+case("upfront_validation_rejects_bad_model_before_spending_tokens", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "bogus/nonexistent-model",
+    },
+  })
+  Triad.setup(nil, host)
+
+  local out = host._tools.triad_start.handler({ task = "Build feature X" }, ctx)
+  assert_eq(out.is_error, true)
+  assert_contains(out.llm_output, "Model 3 (reviewer_model)")
+  assert_contains(out.llm_output, "bogus/nonexistent-model")
+  assert_eq(#host._calls, 0, "no subagent calls should have been made")
+end)
+
+case("full_6_step_multi_provider_happy_path_with_checkpoints_and_acp_elicitation", function()
+  local host, ctx
+  host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+      architect_thinking = "high",
+      implementer_thinking = "low",
+      reviewer_thinking = "medium",
+      save_artifacts_dir = ".maki/triad",
+    },
+    git_state = {
+      is_git = true,
+      head = "abc123def",
+      status = "",
+      diff_stat = "",
+      diff = "",
+    },
+    on_prompt = function(call)
+      if call.name:find("architect", 1, true) then
+        return { text = "PLAN_V1: Touch src/auth.rs and src/pkce.rs; run cargo test.", stats = { turns = 3, tool_calls = 6 } }
+      elseif call.name:find("implementer-refine", 1, true) then
+        return { text = "REFINED_IMPL: Fixed all requested items and tests pass.", stats = { turns = 2, tool_calls = 4 } }
+      elseif call.name:find("implementer", 1, true) then
+        -- Simulate Model 2 modifying src/auth.rs and creating new untracked file src/pkce.rs.
+        host._files["/repo/src/pkce.rs"] = "pub fn verify_pkce() -> bool { true }\n"
+        host._git_state.status = " M src/auth.rs\n?? src/pkce.rs\n"
+        host._git_state.diff_stat = " src/auth.rs | 25 +++++++++++++++++++++++++"
+        host._git_state.diff =
+          "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,2 +1,4 @@\n+fn rotate_token() {}\n"
+        return {
+          text = "INITIAL_IMPL: Implemented PKCE rotation in src/auth.rs and src/pkce.rs.",
+          stats = { turns = 4, tool_calls = 9 },
+        }
+      elseif call.name:find("peer-reviewer", 1, true) then
+        return {
+          text = "PEER_REVIEW_VERBATIM: NEEDS_CHANGES - check expiry edge case at src/auth.rs:42.",
+          stats = { turns = 2, tool_calls = 3 },
+        }
+      elseif call.name:find("senior-reviewer", 1, true) then
+        return {
+          text = "SENIOR_REVIEW_VERBATIM: NEEDS_CHANGES - ensure constant-time compare at src/pkce.rs:18.",
+          stats = { turns = 2, tool_calls = 4 },
+        }
+      end
+      return { text = "OK", stats = { turns = 1, tool_calls = 0 } }
+    end,
+    has_question = true,
+  })
+  Triad.setup(nil, host)
+
+  -- Steps 1 -> 2 -> 3 in one start call.
+  local r1 = host._tools.triad_start.handler({
+    task = "Add OAuth2 PKCE refresh token rotation",
+  }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(#host._calls, 3)
+
+  -- Verify 3 distinct providers, audiences, and thinking levels.
+  assert_eq(host._calls[1].model_spec, "mistral/mistral-large-latest")
+  assert_eq(host._calls[1].audience, "research_sub")
+  assert_eq(host._calls[1].thinking, "high")
+  assert_eq(host._calls[1].resumed, false)
+  assert_eq(host._calls[1].closed, true)
+
+  assert_eq(host._calls[2].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[2].audience, "general_sub")
+  assert_eq(host._calls[2].thinking, "low")
+  assert_contains(host._calls[2].message, "PLAN_V1: Touch src/auth.rs", "Model 2 receives verbatim Model 1 plan")
+
+  assert_eq(host._calls[3].model_spec, "google/gemini-2.5-flash")
+  assert_eq(host._calls[3].audience, "research_sub")
+  assert_eq(host._calls[3].thinking, "medium")
+  assert_contains(host._calls[3].message, "fn rotate_token()", "Model 3 receives ground-truth git diff")
+  assert_contains(host._calls[3].message, "pub fn verify_pkce()", "Model 3 receives newly created untracked file")
+
+  -- Gate 1 output has verbatim Model 3 review + ACP question directive.
+  assert_contains(r1.llm_output, "PEER_REVIEW_VERBATIM")
+  assert_contains(r1.llm_output, "call the native **`question`** tool")
+  -- Mirrored artifacts exist in workspace save_artifacts_dir.
+  assert(host._files["/repo/.maki/triad/01-plan-r1.md"] ~= nil, "plan mirrored")
+  assert(host._files["/repo/.maki/triad/03-peer-review-r1.md"] ~= nil, "peer review mirrored")
+
+  -- Step 4 & 5: User decides to send Model 3's review + their own note -> Model 2 refines -> Model 1 senior review.
+  local r2 = host._tools.triad_step.handler({
+    action = "refine_and_senior_review",
+    feedback_mode = "review_plus_user",
+    user_feedback = "Keep the existing AuthError enum variants unchanged.",
+  }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(#host._calls, 5)
+
+  -- Call 4: Model 2 RESUMED from checkpoint with verbatim Model 3 review + user note!
+  assert_eq(host._calls[4].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[4].resumed, true, "Model 2 must resume its implementation checkpoint")
+  assert_contains(host._calls[4].message, "PEER_REVIEW_VERBATIM", "verbatim peer review forwarded by Lua")
+  assert_contains(host._calls[4].message, "Keep the existing AuthError enum variants unchanged.")
+
+  -- Call 5: Model 1 RESUMED from its Stage 1 research checkpoint!
+  assert_eq(host._calls[5].model_spec, "mistral/mistral-large-latest")
+  assert_eq(host._calls[5].audience, "research_sub")
+  assert_eq(host._calls[5].resumed, true, "Model 1 must resume its original research checkpoint")
+  assert_contains(host._calls[5].message, "REFINED_IMPL")
+  assert_contains(r2.llm_output, "SENIOR_REVIEW_VERBATIM")
+
+  -- Step 6: User writes their own message to Model 2 based on Model 1's review.
+  local r3 = host._tools.triad_step.handler({
+    action = "refine_final",
+    feedback_mode = "user_only",
+    user_feedback = "Use subtle::ConstantTimeEq in src/pkce.rs:18.",
+  }, ctx)
+  assert_eq(r3.is_error, nil)
+  assert_eq(#host._calls, 6)
+  assert_eq(host._calls[6].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[6].resumed, true, "Model 2 resumes checkpoint for final polish")
+  assert_contains(host._calls[6].message, "Use subtle::ConstantTimeEq in src/pkce.rs:18.")
+  assert_not_contains(host._calls[6].message, "SENIOR_REVIEW_VERBATIM", "user_only must NOT include senior review")
+
+  -- Finalize.
+  local r4 = host._tools.triad_step.handler({ action = "complete" }, ctx)
+  assert_eq(r4.is_error, nil)
+  assert_contains(r4.llm_output, "Triad Workflow Complete")
+  assert_contains(r4.llm_output, "`mistral/mistral-large-latest` | 2")
+  assert_contains(r4.llm_output, "`deepseek/deepseek-chat` | 3")
+  assert_contains(r4.llm_output, "`google/gemini-2.5-flash` | 1")
+end)
+
+case("falls_back_to_chat_pause_when_acp_elicitation_unavailable_or_chat_mode", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+      interaction = "auto",
+    },
+    has_question = false, -- e.g. ACP editor without elicitation.form
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({ task = "Fix race condition" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_contains(r1.llm_output, "END YOUR TURN")
+  assert_not_contains(r1.llm_output, "call the native **`question`** tool")
+
+  -- Even if client HAS question tool, interaction = "chat" forces chat pause.
+  host._set_has_question(true)
+  local r2 = host._tools.triad_start.handler({ task = "Fix race condition", interaction = "chat" }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_contains(r2.llm_output, "END YOUR TURN")
+end)
+
+case("pause_after_plan_and_plan_revision_loop", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+      pause_after_plan = true,
+    },
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({ task = "Add webhook retries" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(#host._calls, 1)
+  assert_contains(r1.llm_output, "PLAN_V1")
+
+  -- Revise plan with Model 1 (resumes checkpoint!).
+  local r2 = host._tools.triad_step.handler({
+    action = "revise_plan",
+    user_feedback = "Use exponential backoff capped at 60s.",
+  }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(#host._calls, 2)
+  assert_eq(host._calls[2].resumed, true)
+  assert_contains(r2.llm_output, "REVISED PLAN")
+
+  -- Approve plan with extra note -> runs Model 2 + Model 3.
+  local r3 = host._tools.triad_step.handler({
+    action = "approve_plan",
+    user_feedback = "Add unit test for jitter.",
+  }, ctx)
+  assert_eq(r3.is_error, nil)
+  assert_eq(#host._calls, 4)
+  assert_contains(host._calls[3].message, "REVISED PLAN")
+  assert_contains(host._calls[3].message, "Add unit test for jitter.")
+  assert_contains(r3.llm_output, "PEER_REVIEW_VERBATIM")
+end)
+
+case("repeatable_peer_and_senior_loops_plus_skip_refinement", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+  })
+  Triad.setup(nil, host)
+
+  -- Start (Model 1 -> Model 2 -> Model 3 #1)
+  local r1 = host._tools.triad_start.handler({ task = "Refactor cache" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(#host._calls, 3)
+
+  -- Extra cheap loop: Model 2 refines -> Model 3 #2
+  local r2 = host._tools.triad_step.handler({
+    action = "refine_and_peer_review",
+    feedback_mode = "review_only",
+  }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(#host._calls, 5)
+  assert_eq(host._calls[4].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[5].model_spec, "google/gemini-2.5-flash")
+  assert_contains(r2.llm_output, "Peer Review Complete (Round 2)")
+
+  -- Skip second refinement -> straight to Model 1 senior review #1
+  local r3 = host._tools.triad_step.handler({ action = "senior_review" }, ctx)
+  assert_eq(r3.is_error, nil)
+  assert_eq(#host._calls, 6)
+  assert_eq(host._calls[6].model_spec, "mistral/mistral-large-latest")
+  assert_eq(host._calls[6].resumed, true)
+
+  -- Repeatable senior loop: Model 2 refines -> Model 1 senior review #2
+  local r4 = host._tools.triad_step.handler({
+    action = "refine_and_re_senior_review",
+    feedback_mode = "review_only",
+  }, ctx)
+  assert_eq(r4.is_error, nil)
+  assert_eq(#host._calls, 8)
+  assert_eq(host._calls[7].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[8].model_spec, "mistral/mistral-large-latest")
+  assert_contains(r4.llm_output, "Senior Review Complete (Round 2)")
+
+  -- Accept directly at Gate 2 without sending back to Model 2.
+  local r5 = host._tools.triad_step.handler({ action = "complete" }, ctx)
+  assert_eq(r5.is_error, nil)
+  assert_eq(#host._calls, 8)
+end)
+
+case("retry_recovers_from_failed_stage_without_re_running_completed_stages", function()
+  local fail_peer_once = true
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+    on_prompt = function(call)
+      if call.name:find("peer-reviewer", 1, true) and fail_peer_once then
+        fail_peer_once = false
+        return nil, "HTTP 503 provider overloaded"
+      end
+      return { text = "OUTPUT:" .. call.name, stats = { turns = 1, tool_calls = 1 } }
+    end,
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({ task = "Add metrics" }, ctx)
+  assert_eq(r1.is_error, true)
+  assert_contains(r1.llm_output, 'Stage "peer_review" failed')
+  assert_eq(#host._calls, 3)
+
+  -- Status reports failed stage and recovery instruction.
+  local st = host._tools.triad_status.handler({}, ctx)
+  assert_contains(st.llm_output, "peer_review")
+  assert_contains(st.llm_output, "retry")
+
+  -- Retry only re-runs Model 3 (call #4), NOT Model 1 or Model 2!
+  local r2 = host._tools.triad_step.handler({ action = "retry" }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(#host._calls, 4)
+  assert_eq(host._calls[4].model_spec, "google/gemini-2.5-flash")
+  assert_contains(r2.llm_output, "OUTPUT:triad:peer-reviewer")
+end)
+
+case("per_run_and_per_step_model_overrides_work", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({
+    task = "Migrate parser",
+    architect_model = "openai/gpt-5.4",
+    implementer_model = "mistral/devstral-small",
+  }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(host._calls[1].model_spec, "openai/gpt-5.4")
+  assert_eq(host._calls[2].model_spec, "mistral/devstral-small")
+  assert_eq(host._calls[3].model_spec, "google/gemini-2.5-flash")
+
+  -- Artifact retrieval via triad_status.
+  local art = host._tools.triad_status.handler({ artifact = "peer_review" }, ctx)
+  assert_eq(art.is_error, nil)
+  assert_contains(art.llm_output, "PEER_REVIEW_VERBATIM")
+end)
+
+case("graceful_fallback_when_checkpoint_file_missing_on_resume", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({ task = "Add retry jitter" }, ctx)
+  assert_eq(r1.is_error, nil)
+
+  -- Delete both checkpoint files to simulate external cleanup/corruption.
+  host._files["/state/sessions/data/acp-sess-1/maki-triad/implementer.checkpoint.json"] = nil
+  host._files["/state/sessions/data/acp-sess-1/maki-triad/architect.checkpoint.json"] = nil
+
+  local r2 = host._tools.triad_step.handler({
+    action = "refine_and_senior_review",
+    feedback_mode = "review_only",
+  }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(host._calls[4].resumed, false)
+  assert_contains(host._calls[4].message, "PLAN_V1", "fresh fallback includes architect outline")
+  assert_eq(host._calls[5].resumed, false)
+  assert_contains(host._calls[5].message, "PLAN_V1", "fresh senior fallback includes architect outline")
+end)
+
+case("git_porcelain_parsing_and_diff_truncation_and_non_git_workspace", function()
+  local parsed = Git.parse_porcelain(" M src/a.rs\nR  old.rs -> new.rs\n?? \"quoted name.txt\"\n")
+  assert_eq(#parsed, 3)
+  assert_eq(parsed[1].path, "src/a.rs")
+  assert_eq(parsed[1].untracked, false)
+  assert_eq(parsed[2].path, "new.rs")
+  assert_eq(parsed[3].path, "quoted name.txt")
+  assert_eq(parsed[3].untracked, true)
+
+  -- Large diff truncates cleanly.
+  local host = make_fake_host({
+    git_state = {
+      is_git = true,
+      head = "deadbeef",
+      status = " M big.txt\n?? bin.dat\n",
+      diff_stat = " big.txt | 500 +++",
+      diff = string.rep("x", 10000),
+    },
+    files = {
+      ["/repo/bin.dat"] = "PNG\0\1\2binary",
+    },
+  })
+  local baseline = Git.capture_baseline(host)
+  -- Clear baseline dirty so bin.dat counts as newly created untracked file.
+  baseline.dirty_files = {}
+  local changes = Git.collect_changes(host, baseline, 4096)
+  assert_eq(changes.truncated, true)
+  assert_contains(changes.diff_text, "diff truncated at 4096 bytes")
+
+  -- Non-git workspace degrades gracefully.
+  local nongit = make_fake_host({ git_state = { is_git = false } })
+  local nb = Git.capture_baseline(nongit)
+  assert_eq(nb.is_git, false)
+  local nc = Git.collect_changes(nongit, nb, 4096)
+  assert_eq(nc.is_git, false)
+  assert_contains(nc.status_summary, "not a Git repository")
+end)
+
+case("preexisting_dirty_files_are_flagged_and_not_treated_as_new_files", function()
+  local host = make_fake_host({
+    git_state = {
+      is_git = true,
+      head = "deadbeef",
+      status = "?? scratch_before.txt\n",
+      diff_stat = "",
+      diff = "",
+    },
+    files = {
+      ["/repo/scratch_before.txt"] = "do not treat as model output",
+    },
+  })
+  local baseline = Git.capture_baseline(host)
+  -- Model 2 creates a brand-new file afterward.
+  host._files["/repo/src/created_by_m2.rs"] = "pub fn added() {}\n"
+  host._git_state.status = "?? scratch_before.txt\n?? src/created_by_m2.rs\n"
+
+  local changes = Git.collect_changes(host, baseline, 65536)
+  assert_eq(#changes.new_files, 1)
+  assert_eq(changes.new_files[1], "src/created_by_m2.rs")
+  assert_eq(#changes.preexisting_dirty, 1)
+  assert_eq(changes.preexisting_dirty[1], "scratch_before.txt")
+  assert_contains(changes.diff_text, "pub fn added()")
+  assert_not_contains(changes.diff_text, "do not treat as model output")
+end)
+
+case("package_entrypoint_plugin_maki_triad_lua_loads_cleanly", function()
+  local prev_maki = _G.maki
+  local host = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+  })
+  _G.maki = host
+  local ok, err = pcall(dofile, "plugin/maki-triad.lua")
+  _G.maki = prev_maki
+  assert(ok, "plugin/maki-triad.lua failed to load: " .. tostring(err))
+  assert(host._tools.triad_start ~= nil)
+  assert(host._tools.triad_step ~= nil)
+  assert(host._tools.triad_status ~= nil)
+end)
+
+print(string.format("\nResults: %d passed, %d failed", passed, failed))
+if failed > 0 then
+  os.exit(1)
+end
