@@ -96,21 +96,28 @@ local function resolve_feedback(input, saved_review, reviewer_label)
   return mode, user_text, nil
 end
 
+local function is_duo(state)
+  return state and state.mode == "duo"
+end
+
 local function run_architect_plan(host, ctx, paths, state, extra_context, override_model, override_thinking)
-  local model_spec = override_model or state.models.architect
-  local thinking = override_thinking ~= nil and override_thinking or state.thinking.architect
+  local duo = is_duo(state)
+  local model_spec = override_model or (duo and state.models.implementer or state.models.architect)
+  local thinking = override_thinking ~= nil and override_thinking
+    or (duo and state.thinking.implementer or state.thinking.architect)
+  local checkpoint_path = duo and paths.implementer_checkpoint or paths.architect_checkpoint
 
   local res, err = Runner.run_subagent(host, ctx, {
-    role = "architect",
-    display_name = "triad:architect (" .. model_spec .. ")",
+    role = duo and "implementer" or "architect",
+    display_name = (duo and "duo:researcher (" or "triad:architect (") .. model_spec .. ")",
     model_spec = model_spec,
     thinking = thinking,
     audience = "research_sub",
     prompt_id = "research",
-    mcp = state.options.include_mcp_architect,
-    extra_system = Prompts.ARCHITECT_SYSTEM_ADDENDUM,
-    message = Prompts.research_plan(state.task, extra_context),
-    checkpoint_path = paths.architect_checkpoint,
+    mcp = duo and state.options.include_mcp_implementer or state.options.include_mcp_architect,
+    extra_system = duo and Prompts.DUO_RESEARCHER_SYSTEM_ADDENDUM or Prompts.ARCHITECT_SYSTEM_ADDENDUM,
+    message = Prompts.research_plan(state.task, extra_context, duo),
+    checkpoint_path = checkpoint_path,
     load_checkpoint = false,
     save_checkpoint = true,
   })
@@ -118,67 +125,85 @@ local function run_architect_plan(host, ctx, paths, state, extra_context, overri
     return nil, err
   end
 
-  state.models.architect = model_spec
+  if duo then
+    state.models.implementer = model_spec
+    state.has_implementer_checkpoint = res.checkpoint_saved == true
+  else
+    state.models.architect = model_spec
+    state.has_architect_checkpoint = res.checkpoint_saved == true
+  end
   state.plan = res.text
   state.plan_revision = (state.plan_revision or 0) + 1
-  state.has_architect_checkpoint = res.checkpoint_saved == true
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, "architect", "research_plan", model_spec, res.metrics)
+  State.record_step(state, duo and "implementer" or "architect", "research_plan", model_spec, res.metrics)
   State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
   return res, nil
 end
 
 local function run_architect_revise_plan(host, ctx, paths, state, user_feedback, override_model, override_thinking)
-  local model_spec = override_model or state.models.architect
-  local thinking = override_thinking ~= nil and override_thinking or state.thinking.architect
+  local duo = is_duo(state)
+  local model_spec = override_model or (duo and state.models.implementer or state.models.architect)
+  local thinking = override_thinking ~= nil and override_thinking
+    or (duo and state.thinking.implementer or state.thinking.architect)
+  local checkpoint_path = duo and paths.implementer_checkpoint or paths.architect_checkpoint
+  local has_cp = duo and (state.has_implementer_checkpoint == true) or (state.has_architect_checkpoint == true)
 
   local res, err = Runner.run_subagent(host, ctx, {
-    role = "architect",
-    display_name = "triad:architect-revise (" .. model_spec .. ")",
+    role = duo and "implementer" or "architect",
+    display_name = (duo and "duo:researcher-revise (" or "triad:architect-revise (") .. model_spec .. ")",
     model_spec = model_spec,
     thinking = thinking,
     audience = "research_sub",
     prompt_id = "research",
-    mcp = state.options.include_mcp_architect,
-    extra_system = Prompts.ARCHITECT_SYSTEM_ADDENDUM,
-    message = Prompts.revise_plan(state.task, state.plan, user_feedback, false),
-    message_resumed = Prompts.revise_plan(state.task, state.plan, user_feedback, true),
-    checkpoint_path = paths.architect_checkpoint,
-    load_checkpoint = state.has_architect_checkpoint == true,
+    mcp = duo and state.options.include_mcp_implementer or state.options.include_mcp_architect,
+    extra_system = duo and Prompts.DUO_RESEARCHER_SYSTEM_ADDENDUM or Prompts.ARCHITECT_SYSTEM_ADDENDUM,
+    message = Prompts.revise_plan(state.task, state.plan, user_feedback, false, duo),
+    message_resumed = Prompts.revise_plan(state.task, state.plan, user_feedback, true, duo),
+    checkpoint_path = checkpoint_path,
+    load_checkpoint = has_cp,
     save_checkpoint = true,
   })
   if err then
     return nil, err
   end
 
-  state.models.architect = model_spec
+  if duo then
+    state.models.implementer = model_spec
+    state.has_implementer_checkpoint = res.checkpoint_saved == true
+  else
+    state.models.architect = model_spec
+    state.has_architect_checkpoint = res.checkpoint_saved == true
+  end
   state.plan = res.text
   state.plan_revision = (state.plan_revision or 0) + 1
-  state.has_architect_checkpoint = res.checkpoint_saved == true
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, "architect", "revise_plan", model_spec, res.metrics)
+  State.record_step(state, duo and "implementer" or "architect", "revise_plan", model_spec, res.metrics)
   State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
   return res, nil
 end
 
 local function run_implementer_initial(host, ctx, paths, state, user_notes, override_model, override_thinking)
+  local duo = is_duo(state)
   local model_spec = override_model or state.models.implementer
   local thinking = override_thinking ~= nil and override_thinking or state.thinking.implementer
+  -- In 2-model duo mode, Model 1 seamlessly resumes its own Stage 1 research checkpoint with write tools.
+  local can_resume_research = duo and (state.has_implementer_checkpoint == true)
 
   local res, err = Runner.run_subagent(host, ctx, {
     role = "implementer",
-    display_name = "triad:implementer (" .. model_spec .. ")",
+    display_name = (duo and "duo:implementer (" or "triad:implementer (") .. model_spec .. ")",
     model_spec = model_spec,
     thinking = thinking,
     audience = "general_sub",
     prompt_id = "general",
     mcp = state.options.include_mcp_implementer,
-    extra_system = Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
-    message = Prompts.implement_initial(state.task, state.plan or "", user_notes),
+    extra_system = duo and Prompts.DUO_IMPLEMENTER_SYSTEM_ADDENDUM or Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
+    message = Prompts.implement_initial(state.task, state.plan or "", user_notes, false),
+    message_resumed = Prompts.implement_initial(state.task, state.plan or "", user_notes, true),
     checkpoint_path = paths.implementer_checkpoint,
-    load_checkpoint = false,
+    load_checkpoint = can_resume_research,
     save_checkpoint = true,
   })
   if err then
@@ -204,6 +229,7 @@ local function run_implementer_initial(host, ctx, paths, state, user_notes, over
 end
 
 local function run_implementer_refine(host, ctx, paths, state, refine_opts, override_model, override_thinking)
+  local duo = is_duo(state)
   local model_spec = override_model or state.models.implementer
   local thinking = override_thinking ~= nil and override_thinking or state.thinking.implementer
 
@@ -232,13 +258,13 @@ local function run_implementer_refine(host, ctx, paths, state, refine_opts, over
 
   local res, err = Runner.run_subagent(host, ctx, {
     role = "implementer",
-    display_name = "triad:implementer-refine (" .. model_spec .. ")",
+    display_name = (duo and "duo:implementer-refine (" or "triad:implementer-refine (") .. model_spec .. ")",
     model_spec = model_spec,
     thinking = thinking,
     audience = "general_sub",
     prompt_id = "general",
     mcp = state.options.include_mcp_implementer,
-    extra_system = Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
+    extra_system = duo and Prompts.DUO_IMPLEMENTER_SYSTEM_ADDENDUM or Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
     message = prompt_fresh,
     message_resumed = prompt_resumed,
     checkpoint_path = paths.implementer_checkpoint,
@@ -268,6 +294,7 @@ local function run_implementer_refine(host, ctx, paths, state, refine_opts, over
 end
 
 local function run_peer_review(host, ctx, paths, state, override_model, override_thinking)
+  local duo = is_duo(state)
   local model_spec = override_model or state.models.reviewer
   local thinking = override_thinking ~= nil and override_thinking or state.thinking.reviewer
 
@@ -276,14 +303,14 @@ local function run_peer_review(host, ctx, paths, state, override_model, override
 
   local res, err = Runner.run_subagent(host, ctx, {
     role = "reviewer",
-    display_name = "triad:peer-reviewer (" .. model_spec .. ")",
+    display_name = (duo and "duo:reviewer (" or "triad:peer-reviewer (") .. model_spec .. ")",
     model_spec = model_spec,
     thinking = thinking,
     audience = "research_sub",
     prompt_id = "research",
     mcp = state.options.include_mcp_reviewer,
-    extra_system = Prompts.REVIEWER_SYSTEM_ADDENDUM,
-    message = Prompts.peer_review(state.task, state.plan, state.latest_implementation, changes, next_round),
+    extra_system = duo and Prompts.DUO_REVIEWER_SYSTEM_ADDENDUM or Prompts.REVIEWER_SYSTEM_ADDENDUM,
+    message = Prompts.peer_review(state.task, state.plan, state.latest_implementation, changes, next_round, duo),
     checkpoint_path = nil,
     load_checkpoint = false,
     save_checkpoint = false,
@@ -414,7 +441,7 @@ local function finish_initial_implementation_and_review(host, ctx, paths, state,
   )
 end
 
---- Start a new 3-model Triad workflow.
+--- Start a new 3-model (triad) or 2-model (duo) workflow.
 function M.start(host, base_cfg, input, ctx)
   input = input or {}
   local task = trim(input.task)
@@ -431,7 +458,7 @@ function M.start(host, base_cfg, input, ctx)
     architect = cfg.architect_model,
     implementer = cfg.implementer_model,
     reviewer = cfg.reviewer_model,
-  })
+  }, cfg.mode)
   if val_err then
     return error_result(val_err)
   end
@@ -445,9 +472,10 @@ function M.start(host, base_cfg, input, ctx)
 
   local baseline = Git.capture_baseline(host)
   local state = State.new_run({
+    mode = cfg.mode,
     task = task,
     models = {
-      architect = resolved.architect.spec,
+      architect = resolved.architect and resolved.architect.spec or nil,
       implementer = resolved.implementer.spec,
       reviewer = resolved.reviewer.spec,
     },
@@ -502,7 +530,8 @@ local function execute_refine_flow(host, ctx, paths, state, opts)
   -- opts: { reviewer_kind, follow_up, feedback_mode, user_feedback, override_model, override_thinking }
   local is_senior = opts.reviewer_kind == "senior"
   local review_text = is_senior and state.latest_senior_review or state.latest_peer_review
-  local reviewer_label = is_senior and "Senior Reviewer (Model 1)" or "Peer Reviewer (Model 3)"
+  local reviewer_label = is_senior and "Senior Reviewer (Model 1)"
+    or (is_duo(state) and "Reviewer (Model 2)" or "Peer Reviewer (Model 3)")
 
   local step_key = "refine_final"
   if opts.follow_up == "senior_review" then
@@ -763,7 +792,7 @@ function M.step(host, _base_cfg, input, ctx)
 
   if action == "peer_review" then
     if state.implementation_round < 1 then
-      return error_result("cannot run peer_review before Model 2 has implemented the plan")
+      return error_result("cannot run peer_review before initial implementation is complete")
     end
     local _, changes, rev_err = run_peer_review(host, ctx, paths, state, override_model, override_thinking)
     if rev_err then
@@ -776,11 +805,16 @@ function M.step(host, _base_cfg, input, ctx)
     end
     return markdown_result(
       Format.peer_review_gate(state, changes, use_question),
-      "peer review #" .. tostring(state.peer_review_round)
+      (is_duo(state) and "review #" or "peer review #") .. tostring(state.peer_review_round)
     )
   end
 
   if action == "senior_review" then
+    if is_duo(state) then
+      return error_result(
+        'senior_review is only available in 3-model (triad) mode; in 2-model (duo) mode use "peer_review", "refine_final", "refine_and_peer_review", or "complete"'
+      )
+    end
     if state.implementation_round < 1 then
       return error_result("cannot run senior_review before Model 2 has implemented the plan")
     end
@@ -800,6 +834,11 @@ function M.step(host, _base_cfg, input, ctx)
   end
 
   if action == "refine_and_senior_review" then
+    if is_duo(state) then
+      return error_result(
+        'refine_and_senior_review is only available in 3-model (triad) mode; in 2-model (duo) mode use "refine_final" or "refine_and_peer_review"'
+      )
+    end
     if state.implementation_round < 1 then
       return error_result("cannot refine before Model 2 has completed initial implementation")
     end
@@ -819,9 +858,9 @@ function M.step(host, _base_cfg, input, ctx)
 
   if action == "refine_and_peer_review" then
     if state.implementation_round < 1 then
-      return error_result("cannot refine before Model 2 has completed initial implementation")
+      return error_result("cannot refine before initial implementation is complete")
     end
-    local mode, user_text, fb_err = resolve_feedback(input, state.latest_peer_review, "peer")
+    local mode, user_text, fb_err = resolve_feedback(input, state.latest_peer_review, is_duo(state) and "reviewer" or "peer")
     if fb_err then
       return error_result(fb_err)
     end
@@ -837,11 +876,14 @@ function M.step(host, _base_cfg, input, ctx)
 
   if action == "refine_final" then
     if state.implementation_round < 1 then
-      return error_result("cannot refine before Model 2 has completed initial implementation")
+      return error_result("cannot refine before initial implementation is complete")
     end
-    local reviewer_kind = (state.latest_senior_review and state.latest_senior_review ~= "") and "senior" or "peer"
+    local reviewer_kind = (not is_duo(state) and state.latest_senior_review and state.latest_senior_review ~= "")
+        and "senior"
+      or "peer"
     local saved_review = reviewer_kind == "senior" and state.latest_senior_review or state.latest_peer_review
-    local mode, user_text, fb_err = resolve_feedback(input, saved_review, reviewer_kind)
+    local label = reviewer_kind == "senior" and "senior" or (is_duo(state) and "reviewer" or "peer")
+    local mode, user_text, fb_err = resolve_feedback(input, saved_review, label)
     if fb_err then
       return error_result(fb_err)
     end
@@ -856,6 +898,11 @@ function M.step(host, _base_cfg, input, ctx)
   end
 
   if action == "refine_and_re_senior_review" then
+    if is_duo(state) then
+      return error_result(
+        'refine_and_re_senior_review is only available in 3-model (triad) mode; in 2-model (duo) mode use "refine_and_peer_review" or "refine_final"'
+      )
+    end
     if state.implementation_round < 1 then
       return error_result("cannot refine before Model 2 has completed initial implementation")
     end

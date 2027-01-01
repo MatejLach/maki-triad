@@ -313,15 +313,15 @@ local function make_fake_host(opts)
   local callable_has_question = opts.has_question ~= false
   local response_fn = opts.on_prompt
     or function(call)
-      if call.name:find("architect-revise", 1, true) then
+      if call.name:find("architect-revise", 1, true) or call.name:find("researcher-revise", 1, true) then
         return { text = "REVISED PLAN: Updated outline for " .. call.model_spec, stats = { turns = 2, tool_calls = 3 } }
-      elseif call.name:find("architect", 1, true) then
+      elseif call.name:find("architect", 1, true) or call.name:find("duo:researcher", 1, true) then
         return { text = "PLAN_V1: Touch src/auth.rs and src/pkce.rs; run cargo test.", stats = { turns = 3, tool_calls = 6 } }
       elseif call.name:find("implementer-refine", 1, true) then
         return { text = "REFINED_IMPL: Fixed all requested items and tests pass.", stats = { turns = 2, tool_calls = 4 } }
       elseif call.name:find("implementer", 1, true) then
         return { text = "INITIAL_IMPL: Implemented PKCE rotation in src/auth.rs and src/pkce.rs.", stats = { turns = 4, tool_calls = 9 } }
-      elseif call.name:find("peer-reviewer", 1, true) then
+      elseif call.name:find("peer-reviewer", 1, true) or call.name:find("duo:reviewer", 1, true) then
         return { text = "PEER_REVIEW_VERBATIM: NEEDS_CHANGES - check expiry edge case at src/auth.rs:42.", stats = { turns = 2, tool_calls = 3 } }
       elseif call.name:find("senior-reviewer", 1, true) then
         return { text = "SENIOR_REVIEW_VERBATIM: NEEDS_CHANGES - ensure constant-time compare at src/pkce.rs:18.", stats = { turns = 2, tool_calls = 4 } }
@@ -1114,6 +1114,174 @@ case("package_entrypoint_plugin_maki_triad_lua_loads_cleanly", function()
   assert(host._tools.triad_start ~= nil)
   assert(host._tools.triad_step ~= nil)
   assert(host._tools.triad_status ~= nil)
+end)
+
+case("duo_mode_auto_detects_from_two_models_and_resumes_research_checkpoint", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "mistral/mistral-large-latest",
+      implementer_thinking = "medium",
+      reviewer_thinking = "high",
+    },
+  })
+  Triad.setup(nil, host)
+
+  -- Start with only 2 models configured (no architect_model).
+  local r1 = host._tools.triad_start.handler({ task = "Add CSV export for metrics" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(#host._calls, 3)
+
+  -- Call 1: Model 1 (Researcher + Implementer) does read-only research & saves checkpoint.
+  assert_eq(host._calls[1].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[1].audience, "research_sub")
+  assert_eq(host._calls[1].thinking, "medium")
+  assert_eq(host._calls[1].resumed, false)
+
+  -- Call 2: SAME Model 1 resumes its Stage 1 research checkpoint with general_sub write tools!
+  assert_eq(host._calls[2].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[2].audience, "general_sub")
+  assert_eq(host._calls[2].resumed, true, "duo implementer must resume its own research checkpoint")
+
+  -- Call 3: Model 2 (Reviewer) independently reviews the workspace diff.
+  assert_eq(host._calls[3].model_spec, "mistral/mistral-large-latest")
+  assert_eq(host._calls[3].audience, "research_sub")
+  assert_eq(host._calls[3].thinking, "high")
+  assert_eq(host._calls[3].resumed, false)
+
+  -- Gate output reflects 2-model duo mode and omits senior-review options.
+  assert_contains(r1.llm_output, "Triad (2-Model Duo)")
+  assert_contains(r1.llm_output, "Model 1 (Researcher + Implementer)")
+  assert_contains(r1.llm_output, "Model 2 (Reviewer)")
+  assert_contains(r1.llm_output, "PEER_REVIEW_VERBATIM")
+  assert_not_contains(r1.llm_output, "refine_and_senior_review")
+
+  -- Senior-only actions are cleanly rejected in duo mode.
+  local bad1 = host._tools.triad_step.handler({ action = "senior_review" }, ctx)
+  assert_eq(bad1.is_error, true)
+  assert_contains(bad1.llm_output, "3-model (triad) mode")
+
+  local bad2 = host._tools.triad_step.handler({ action = "refine_and_senior_review", feedback_mode = "review_only" }, ctx)
+  assert_eq(bad2.is_error, true)
+  assert_contains(bad2.llm_output, "refine_final")
+
+  -- Loop: Model 1 refines with Model 2's verbatim review -> Model 2 re-reviews.
+  local r2 = host._tools.triad_step.handler({
+    action = "refine_and_peer_review",
+    feedback_mode = "review_plus_user",
+    user_feedback = "Also handle empty tables.",
+  }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(#host._calls, 5)
+  assert_eq(host._calls[4].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[4].resumed, true)
+  assert_contains(host._calls[4].message, "PEER_REVIEW_VERBATIM")
+  assert_contains(host._calls[4].message, "Also handle empty tables.")
+  assert_eq(host._calls[5].model_spec, "mistral/mistral-large-latest")
+
+  -- Final refinement -> complete.
+  local r3 = host._tools.triad_step.handler({
+    action = "refine_final",
+    feedback_mode = "review_only",
+  }, ctx)
+  assert_eq(r3.is_error, nil)
+  assert_contains(r3.llm_output, "Re-review with Model 2 (Reviewer)")
+  assert_not_contains(r3.llm_output, "senior_review")
+
+  local st = host._tools.triad_status.handler({}, ctx)
+  assert_eq(st.is_error, nil)
+  assert_contains(st.llm_output, "**Mode:** `duo` (2-model)")
+  assert_contains(st.llm_output, "Model 1 (Researcher + Implementer)")
+  assert_contains(st.llm_output, "Model 2 (Reviewer)")
+
+  local r4 = host._tools.triad_step.handler({ action = "complete" }, ctx)
+  assert_eq(r4.is_error, nil)
+  assert_contains(r4.llm_output, "`deepseek/deepseek-chat` | 4")
+  assert_contains(r4.llm_output, "`mistral/mistral-large-latest` | 2")
+end)
+
+case("duo_mode_works_with_architect_and_reviewer_alias_and_plan_pause", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      reviewer_model = "google/gemini-2.5-flash",
+      architect_thinking = "high",
+      pause_after_plan = true,
+    },
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({ task = "Add rate limiter" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(#host._calls, 1)
+  assert_eq(host._calls[1].model_spec, "mistral/mistral-large-latest")
+  assert_eq(host._calls[1].thinking, "high")
+  assert_contains(r1.llm_output, "Triad (2-Model Duo) Stage 1 Complete")
+
+  local r2 = host._tools.triad_step.handler({ action = "revise_plan", user_feedback = "Use token bucket." }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(#host._calls, 2)
+  assert_eq(host._calls[2].model_spec, "mistral/mistral-large-latest")
+  assert_eq(host._calls[2].resumed, true)
+
+  local r3 = host._tools.triad_step.handler({ action = "approve_plan", user_feedback = "Keep config minimal." }, ctx)
+  assert_eq(r3.is_error, nil)
+  assert_eq(#host._calls, 4)
+  assert_eq(host._calls[3].model_spec, "mistral/mistral-large-latest")
+  assert_eq(host._calls[3].audience, "general_sub")
+  assert_eq(host._calls[3].resumed, true)
+  assert_contains(host._calls[3].message, "Keep config minimal.")
+  assert_eq(host._calls[4].model_spec, "google/gemini-2.5-flash")
+end)
+
+case("explicit_duo_mode_override_with_three_configured_defaults", function()
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+  })
+  Triad.setup(nil, host)
+
+  -- Default 3 models in init.lua, but request mode = "duo" for this run.
+  local r1 = host._tools.triad_start.handler({
+    task = "Small CLI flag tweak",
+    mode = "duo",
+  }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(#host._calls, 3)
+  assert_eq(host._calls[1].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[2].model_spec, "deepseek/deepseek-chat")
+  assert_eq(host._calls[3].model_spec, "google/gemini-2.5-flash")
+
+  -- Explicitly passing architect_model on a duo run uses that override as the builder.
+  local r2 = host._tools.triad_start.handler({
+    task = "Another tweak",
+    mode = "duo",
+    architect_model = "openai/gpt-5.4",
+  }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_eq(host._calls[4].model_spec, "openai/gpt-5.4")
+  assert_eq(host._calls[5].model_spec, "openai/gpt-5.4")
+  assert_eq(host._calls[6].model_spec, "google/gemini-2.5-flash")
+end)
+
+case("duo_mode_rejects_missing_reviewer_or_builder", function()
+  local base_missing_rev = Config.normalize({
+    architect_model = "mistral/mistral-large-latest",
+    implementer_model = "deepseek/deepseek-chat",
+  })
+  local _, err1 = Config.resolve_run_config(base_missing_rev, {})
+  assert(err1 ~= nil, "missing reviewer_model must fail")
+  assert_contains(err1, "reviewer_model")
+
+  local base_only_rev = Config.normalize({
+    reviewer_model = "google/gemini-2.5-flash",
+  })
+  local _, err2 = Config.resolve_run_config(base_only_rev, { mode = "duo" })
+  assert(err2 ~= nil, "missing builder must fail in duo mode")
+  assert_contains(err2, "implementer_model")
 end)
 
 print(string.format("\nResults: %d passed, %d failed", passed, failed))

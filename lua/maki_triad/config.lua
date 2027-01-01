@@ -8,18 +8,28 @@ local VALID_INTERACTIONS = {
   chat = true,
 }
 
+local VALID_MODES = {
+  auto = true,
+  triad = true,
+  duo = true,
+}
+
 M.OPTION_SPECS = {
+  mode = {
+    default = "auto",
+    desc = 'Workflow mode: "auto" (3-model triad if all 3 models are set; 2-model duo if reviewer + one of implementer/architect is set), "triad" (3 models), or "duo" (2 models: researcher+implementer and reviewer).',
+  },
   architect_model = {
     type = "string",
-    desc = "Model 1 (bigger): provider/model-id for deep research, planning, and final senior review.",
+    desc = "Model 1 in 3-model mode (research, planning, senior review). In 2-model mode, optional alias for the researcher+implementer model if implementer_model is omitted.",
   },
   implementer_model = {
     type = "string",
-    desc = "Model 2 (smaller): provider/model-id for implementation and review-driven refinement.",
+    desc = "Model 2 in 3-model mode (implementation & refinement), or Model 1 (researcher+implementer) in 2-model mode.",
   },
   reviewer_model = {
     type = "string",
-    desc = "Model 3 (smaller): provider/model-id for initial peer review of Model 2's implementation.",
+    desc = "Reviewer model: Model 3 (peer reviewer) in 3-model mode, or Model 2 (reviewer) in 2-model mode.",
   },
   architect_thinking = {
     type = "string",
@@ -27,11 +37,11 @@ M.OPTION_SPECS = {
   },
   implementer_thinking = {
     type = "string",
-    desc = "Optional thinking setting for Model 2.",
+    desc = "Optional thinking setting for the implementer (or researcher+implementer in 2-model mode).",
   },
   reviewer_thinking = {
     type = "string",
-    desc = "Optional thinking setting for Model 3.",
+    desc = "Optional thinking setting for the reviewer model.",
   },
   interaction = {
     default = "auto",
@@ -39,23 +49,23 @@ M.OPTION_SPECS = {
   },
   pause_after_plan = {
     default = false,
-    desc = "Pause for user approval right after Model 1's research/plan before Model 2 starts editing.",
+    desc = "Pause for user approval right after the research/plan stage before editing files.",
   },
   auto_initial_review = {
     default = true,
-    desc = "Automatically send Model 2's initial implementation to Model 3 for peer review.",
+    desc = "Automatically send the initial implementation to the reviewer model.",
   },
   include_mcp_architect = {
     default = false,
-    desc = "Allow MCP tools inside Model 1 research and senior review subagents.",
+    desc = "Allow MCP tools inside the architect (or researcher in 2-model mode) subagent.",
   },
   include_mcp_implementer = {
     default = false,
-    desc = "Allow MCP tools inside Model 2 implementation subagents.",
+    desc = "Allow MCP tools inside the implementer subagent.",
   },
   include_mcp_reviewer = {
     default = false,
-    desc = "Allow MCP tools inside Model 3 peer review subagents.",
+    desc = "Allow MCP tools inside the reviewer subagent.",
   },
   max_diff_bytes = {
     default = 65536,
@@ -69,6 +79,7 @@ M.OPTION_SPECS = {
 }
 
 M.DEFAULTS = {
+  mode = "auto",
   architect_model = nil,
   implementer_model = nil,
   reviewer_model = nil,
@@ -163,6 +174,13 @@ function M.normalize(raw)
     end
   end
 
+  local mode = non_empty_string(cfg.mode) or "auto"
+  if not VALID_MODES[mode] then
+    return nil,
+      string.format('maki-triad: invalid mode "%s" (expected "auto", "triad", or "duo")', tostring(cfg.mode))
+  end
+  cfg.mode = mode
+
   cfg.architect_model = non_empty_string(cfg.architect_model)
   cfg.implementer_model = non_empty_string(cfg.implementer_model)
   cfg.reviewer_model = non_empty_string(cfg.reviewer_model)
@@ -206,14 +224,21 @@ function M.resolve_run_config(base_cfg, input)
     merged[k] = v
   end
 
-  if non_empty_string(input.architect_model) then
-    merged.architect_model = non_empty_string(input.architect_model)
+  local input_arch = non_empty_string(input.architect_model)
+  local input_impl = non_empty_string(input.implementer_model)
+  local input_rev = non_empty_string(input.reviewer_model)
+
+  if non_empty_string(input.mode) then
+    merged.mode = non_empty_string(input.mode)
   end
-  if non_empty_string(input.implementer_model) then
-    merged.implementer_model = non_empty_string(input.implementer_model)
+  if input_arch then
+    merged.architect_model = input_arch
   end
-  if non_empty_string(input.reviewer_model) then
-    merged.reviewer_model = non_empty_string(input.reviewer_model)
+  if input_impl then
+    merged.implementer_model = input_impl
+  end
+  if input_rev then
+    merged.reviewer_model = input_rev
   end
   if input.architect_thinking ~= nil then
     merged.architect_thinking = normalize_thinking(input.architect_thinking)
@@ -239,6 +264,62 @@ function M.resolve_run_config(base_cfg, input)
     return nil, err
   end
 
+  -- Determine effective mode ("triad" = 3 models, "duo" = 2 models: researcher+implementer & reviewer).
+  local effective_mode = cfg.mode
+  if effective_mode == "auto" then
+    if cfg.architect_model and cfg.implementer_model and cfg.reviewer_model then
+      effective_mode = "triad"
+    elseif cfg.reviewer_model and (cfg.implementer_model or cfg.architect_model) then
+      effective_mode = "duo"
+    else
+      effective_mode = "triad"
+    end
+  end
+
+  if effective_mode == "duo" then
+    -- Pick the unified Researcher+Implementer model.
+    -- If the user explicitly passed architect_model (without implementer_model) for this duo run,
+    -- honor that override over a default implementer_model from init.lua.
+    local builder_model, builder_thinking
+    if input_impl then
+      builder_model = input_impl
+      builder_thinking = cfg.implementer_thinking
+    elseif input_arch then
+      builder_model = input_arch
+      builder_thinking = cfg.architect_thinking ~= nil and cfg.architect_thinking or cfg.implementer_thinking
+    elseif cfg.implementer_model then
+      builder_model = cfg.implementer_model
+      builder_thinking = cfg.implementer_thinking ~= nil and cfg.implementer_thinking or cfg.architect_thinking
+    else
+      builder_model = cfg.architect_model
+      builder_thinking = cfg.architect_thinking ~= nil and cfg.architect_thinking or cfg.implementer_thinking
+    end
+
+    local missing = {}
+    if not builder_model then
+      table.insert(missing, "implementer_model (or architect_model)")
+    end
+    if not cfg.reviewer_model then
+      table.insert(missing, "reviewer_model")
+    end
+    if #missing > 0 then
+      return nil,
+        "Missing required 2-model (duo) configuration: "
+          .. table.concat(missing, ", ")
+          .. '. Set them in ~/.config/maki/init.lua under plugins["maki-triad"] '
+          .. 'or pass them as parameters (e.g. implementer_model = "deepseek/deepseek-chat", '
+          .. 'reviewer_model = "mistral/mistral-large-latest").'
+    end
+
+    cfg.mode = "duo"
+    cfg.architect_model = nil
+    cfg.implementer_model = builder_model
+    cfg.implementer_thinking = builder_thinking
+    cfg.architect_thinking = nil
+    cfg.include_mcp_implementer = cfg.include_mcp_implementer or cfg.include_mcp_architect
+    return cfg, nil
+  end
+
   local missing = {}
   if not cfg.architect_model then
     table.insert(missing, "architect_model")
@@ -254,11 +335,14 @@ function M.resolve_run_config(base_cfg, input)
     return nil,
       "Missing required model configuration: "
         .. table.concat(missing, ", ")
-        .. ". Set them in ~/.config/maki/init.lua under plugins[\"maki-triad\"] "
-        .. 'or pass them as parameters (e.g. architect_model = "mistral/mistral-large-latest", '
+        .. '. Set all 3 models for Triad mode (architect_model, implementer_model, reviewer_model) '
+        .. "or set 2 models (implementer_model [or architect_model] + reviewer_model) for 2-model Duo mode "
+        .. 'in ~/.config/maki/init.lua under plugins["maki-triad"] or via triad_start parameters '
+        .. '(e.g. architect_model = "mistral/mistral-large-latest", '
         .. 'implementer_model = "deepseek/deepseek-chat", reviewer_model = "google/gemini-2.5-flash").'
   end
 
+  cfg.mode = "triad"
   return cfg, nil
 end
 

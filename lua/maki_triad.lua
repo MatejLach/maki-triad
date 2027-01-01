@@ -45,12 +45,18 @@ end
 local function register_tools(host, get_cfg)
   host.api.register_tool({
     name = "triad_start",
-    description = [[Start a multi-provider 3-model Triad workflow for a feature or bug fix:
-1. Model 1 (Architect, bigger) performs read-only codebase research and produces an implementation outline (checkpoint saved).
+    description = [[Start a multi-provider 3-model (triad) or 2-model (duo) coding workflow for a feature or bug fix:
+
+3-model Triad mode (default when all 3 models are configured):
+1. Model 1 (Architect, bigger) performs read-only research & writes an implementation outline (checkpoint saved).
 2. Model 2 (Implementer, smaller) implements the feature using Model 1's outline (checkpoint saved).
 3. Model 3 (Peer Reviewer, smaller) reviews the ground-truth workspace diff and returns an initial review.
 
-All 3 models can be on different providers (`provider/model-id`). Configured defaults from `init.lua` are used automatically unless overridden here.
+2-model Duo mode (automatic when only reviewer_model + one of implementer_model/architect_model is set, or explicit via mode = "duo"):
+1. Model 1 (Researcher + Implementer) performs read-only research & outlines, then resumes its checkpoint with write tools to implement.
+2. Model 2 (Reviewer) independently reviews the ground-truth workspace diff.
+
+Every model can be on a different provider (`provider/model-id`). Configured defaults from `init.lua` are used automatically unless overridden here.
 After calling this tool, strictly follow the "Action Required From Orchestrator" instructions in its output (display the full review/plan verbatim and prompt the user via `question` or chat).]],
     kind = "execute",
     audiences = { "main" },
@@ -66,19 +72,24 @@ After calling this tool, strictly follow the "Action Required From Orchestrator"
         },
         extra_context = {
           type = "string",
-          description = "Optional extra constraints, file hints, or acceptance criteria for Model 1.",
+          description = "Optional extra constraints, file hints, or acceptance criteria for Stage 1 research.",
+        },
+        mode = {
+          type = "string",
+          enum = { "auto", "triad", "duo" },
+          description = 'Optional workflow mode: "auto" (default: 3-model triad if all 3 models are set, else 2-model duo if reviewer + one builder is set), "triad" (3 models), or "duo" (2 models: researcher+implementer and reviewer).',
         },
         architect_model = {
           type = "string",
-          description = 'Optional override for Model 1 (bigger architect/senior reviewer), as "provider/model-id".',
+          description = 'Optional override for Model 1 (architect/senior reviewer in 3-model mode, or researcher+implementer alias in 2-model mode), as "provider/model-id".',
         },
         implementer_model = {
           type = "string",
-          description = 'Optional override for Model 2 (smaller implementer), as "provider/model-id".',
+          description = 'Optional override for the implementer (Model 2 in 3-model mode, or Model 1 researcher+implementer in 2-model mode), as "provider/model-id".',
         },
         reviewer_model = {
           type = "string",
-          description = 'Optional override for Model 3 (smaller peer reviewer), as "provider/model-id".',
+          description = 'Optional override for the reviewer (Model 3 peer reviewer in 3-model mode, or Model 2 reviewer in 2-model mode), as "provider/model-id".',
         },
         architect_thinking = {
           type = "string",
@@ -86,19 +97,19 @@ After calling this tool, strictly follow the "Action Required From Orchestrator"
         },
         implementer_thinking = {
           type = "string",
-          description = "Optional thinking override for Model 2.",
+          description = "Optional thinking override for the implementer (or researcher+implementer in 2-model mode).",
         },
         reviewer_thinking = {
           type = "string",
-          description = "Optional thinking override for Model 3.",
+          description = "Optional thinking override for the reviewer.",
         },
         pause_after_plan = {
           type = "boolean",
-          description = "If true, pause right after Model 1's research & plan for user approval before Model 2 starts editing.",
+          description = "If true, pause right after Stage 1 research & plan for user approval before editing files.",
         },
         auto_initial_review = {
           type = "boolean",
-          description = "If false, stop after Model 2 implements without automatically running Model 3 peer review.",
+          description = "If false, stop after initial implementation without automatically running the reviewer.",
         },
         interaction = {
           type = "string",
@@ -111,13 +122,18 @@ After calling this tool, strictly follow the "Action Required From Orchestrator"
       {
         task = "Add OAuth2 PKCE refresh token rotation to the auth service",
       },
+      {
+        task = "Add CSV export for usage reports",
+        mode = "duo",
+      },
     },
     header = function(input)
       local t = (input and input.task) or ""
       if #t > 60 then
         t = t:sub(1, 57) .. "..."
       end
-      return "triad start: " .. t
+      local prefix = (input and input.mode == "duo") and "triad (duo) start: " or "triad start: "
+      return prefix .. t
     end,
     restore = make_restore(6),
     handler = function(input, ctx)
@@ -127,19 +143,19 @@ After calling this tool, strictly follow the "Action Required From Orchestrator"
 
   host.api.register_tool({
     name = "triad_step",
-    description = [[Advance an active Triad 3-model workflow after a user checkpoint decision, run a repeatable review/refinement loop, or retry a failed stage.
+    description = [[Advance an active Triad (3-model) or Duo (2-model) workflow after a user checkpoint decision, run a repeatable review/refinement loop, or retry a failed stage.
 
-Verbatim reviews from Model 3 and Model 1 are persisted inside plugin state—never re-paste them into `user_feedback`. Only put the user's own notes or custom review in `user_feedback`.
+Verbatim reviews are persisted inside plugin state—never re-paste them into `user_feedback`. Only put the user's own notes or custom review in `user_feedback`.
 
 Actions:
-- `approve_plan`: Start Model 2 implementation (+ Model 3 review) after a plan pause.
-- `revise_plan`: Resume Model 1 to revise the plan using `user_feedback`.
-- `refine_and_senior_review`: Resume Model 2 with Model 3's review / user notes / custom review, then resume Model 1 for Senior Review.
-- `refine_and_peer_review`: Resume Model 2 with feedback, then run another cheap Model 3 Peer Review loop.
-- `senior_review`: Skip refinement (or re-verify) and send current implementation directly to Model 1 for Senior Review.
-- `peer_review`: Run or re-run Model 3 Peer Review on the current workspace diff.
-- `refine_final`: Resume Model 2 with Model 1's senior review / user message / both for final fixes.
-- `refine_and_re_senior_review`: Resume Model 2 with feedback, then resume Model 1 for another Senior Review pass.
+- `approve_plan`: Start initial implementation (+ automatic review if enabled) after a plan pause.
+- `revise_plan`: Resume the researcher to revise the plan using `user_feedback`.
+- `refine_and_senior_review`: (3-model only) Resume Model 2 with peer review / user feedback, then resume Model 1 for Senior Review.
+- `refine_and_peer_review`: Resume the implementer with feedback, then run another review pass with the reviewer model.
+- `senior_review`: (3-model only) Skip refinement (or re-verify) and send current implementation directly to Model 1 for Senior Review.
+- `peer_review`: Run or re-run the reviewer model on the current workspace diff.
+- `refine_final`: Resume the implementer with the latest review / user message / both for fixes, then confirm completion.
+- `refine_and_re_senior_review`: (3-model only) Resume Model 2 with feedback, then resume Model 1 for another Senior Review pass.
 - `retry`: Resume from the last failed/cancelled stage without repeating completed stages.
 - `complete`: Accept the current implementation and finish the workflow.
 - `cancel`: Stop the workflow without further model calls.]],
@@ -195,7 +211,7 @@ Actions:
       {
         action = "refine_final",
         feedback_mode = "user_only",
-        user_feedback = "Fix issue #1 from the senior review, but leave the public function signature unchanged.",
+        user_feedback = "Fix issue #1 from the review, but leave the public function signature unchanged.",
       },
     },
     header = function(input)
@@ -213,7 +229,7 @@ Actions:
 
   host.api.register_tool({
     name = "triad_status",
-    description = "Inspect the active Triad 3-model workflow stage, models, checkpoint status, usage stats, and saved artifact paths, or retrieve a saved verbatim artifact (plan, implementation, peer_review, senior_review).",
+    description = "Inspect the active Triad/Duo workflow mode, stage, models, checkpoint status, usage stats, and saved artifact paths, or retrieve a saved verbatim artifact (plan, implementation, peer_review, senior_review).",
     kind = "read",
     permission = "fs_read",
     audiences = { "main" },
@@ -244,7 +260,7 @@ Actions:
     host.api.register_prompt_hint({
       slot = "tool_usage",
       prompt = "system",
-      content = "- **maki-triad** (`triad_start`, `triad_step`, `triad_status`): When the user asks to run the 3-model / Triad workflow (or uses `/user:triad` / `/project:triad`), delegate the entire research -> implement -> review cycle through `triad_start` and `triad_step` instead of editing files directly. Always show returned plans/reviews verbatim and follow the checkpoint interaction directive (`question` tool when instructed, or pausing in chat).",
+      content = "- **maki-triad** (`triad_start`, `triad_step`, `triad_status`): When the user asks to run the 3-model Triad or 2-model Duo workflow (or uses `/user:triad` / `/project:triad`), delegate the entire research -> implement -> review cycle through `triad_start` and `triad_step` instead of editing files directly. Always show returned plans/reviews verbatim and follow the checkpoint interaction directive (`question` tool when instructed, or pausing in chat).",
     })
   end
 end

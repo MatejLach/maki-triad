@@ -1,10 +1,15 @@
 # maki-triad
 
-A **[Maki](https://maki.sh)** Lua plugin + ACP slash command and skill that lets you build larger features and bug fixes by coordinating **3 models across up to 3 different providers**:
+A **[Maki](https://maki.sh)** Lua plugin + ACP slash command and skill that coordinates **3 models** (or optionally **2 models**) across different providers to research, implement, and review features and bug fixes:
 
+**3-Model Triad Mode (default when all 3 models are configured):**
 1. **Model 1 — Architect & Senior Reviewer (bigger model):** Performs deep read-only codebase research and produces a concrete implementation outline tailored to orient a smaller model (saving its conversation checkpoint). Later, resumes that exact checkpoint to review the semi-final implementation against its original research and plan.
 2. **Model 2 — Implementer (smaller model):** Implements the feature using Model 1's verbatim outline and keeps a persisted checkpoint across every refinement round so it remembers what it built and why.
 3. **Model 3 — Peer Reviewer (smaller model, third provider):** Independently reviews the ground-truth workspace `git diff` (including newly created untracked files) with read-only codebase tools before you spend bigger-model tokens on a senior review.
+
+**Optional 2-Model Duo Mode (automatic when only 2 models are configured, or via `mode = "duo"`):**
+1. **Model 1 — Researcher + Implementer:** Performs read-only codebase research & outlines, then **resumes its own research checkpoint** with full editing tools to implement and refine without re-reading the repo.
+2. **Model 2 — Reviewer:** Independently reviews the ground-truth workspace `git diff` with read-only codebase tools, with repeatable review/refine checkpoints.
 
 Built specifically for **Maki over ACP** in **Zed** and **JetBrains IDEs**, while working seamlessly in Maki's terminal UI as well.
 
@@ -19,6 +24,8 @@ Built specifically for **Maki over ACP** in **Zed** and **JetBrains IDEs**, whil
   - [Step 1: Install the Maki Plugin](#step-1-install-the-maki-plugin)
   - [Step 2: Install the ACP Slash Command & Skill](#step-2-install-the-acp-slash-command--skill)
 - [Configuration](#configuration)
+  - [3-Model Triad Configuration](#3-model-triad-configuration)
+  - [2-Model Duo Configuration (Optional)](#2-model-duo-configuration-optional)
   - [Multi-Provider Setup Examples](#multi-provider-setup-examples)
   - [Per-Project Overrides](#per-project-overrides)
   - [All Configuration Options](#all-configuration-options)
@@ -39,6 +46,8 @@ Built specifically for **Maki over ACP** in **Zed** and **JetBrains IDEs**, whil
 ---
 
 ## How the Workflow Runs
+
+### 3-Model Triad Mode
 
 ```text
 /user:triad <feature or bug fix>
@@ -85,13 +94,39 @@ Built specifically for **Maki over ACP** in **Zed** and **JetBrains IDEs**, whil
 [Stage 6] Optional Model 2 Final Polish (resumes checkpoint) -> Accept / Re-review
 ```
 
+### 2-Model Duo Mode (Optional)
+
+```text
+/user:triad <feature or bug fix>   (with 2 models configured, or mode="duo")
+   │
+   ▼
+[Stage 1] Model 1 (Researcher + Implementer, read-only, Provider A)
+   │  • Explores the repo and produces the implementation outline
+   │  • Saves checkpoint + 01-plan-r1.md (optional pause if pause_after_plan = true)
+   ▼
+[Stage 2] Model 1 Implements (resumes its Stage 1 checkpoint with full tools)
+   │  • Keeps all research context in memory—zero wasted re-reads
+   │  • Implements changes & runs tests, updates checkpoint
+   ▼
+[Stage 3] Model 2 (Reviewer, read-only, Provider B)
+   │  • Reviews ground-truth git diff + newly created untracked files
+   ▼
+═══════════════ Checkpoint (ACP Form or Chat Pause) ═══════════════
+   │  You read Model 2's full review verbatim and choose:
+   │    • Send review as-is to Model 1 -> Refine & finish
+   │    • Send review + your notes to Model 1 -> Refine & finish
+   │    • Send only your own review to Model 1 -> Refine & finish
+   │    • Refine & re-review with Model 2 (repeatable loop)
+   │    • Accept as done (skip refinement)
+```
+
 ---
 
 ## Why a Plugin + ACP Command/Skill?
 
-- **Persisted subagent checkpoints:** Maki's built-in `task` tool deletes saved transcripts on success. `maki-triad` uses `maki.agent.session()`, `Session:save_to()`, and `maki.agent.load_checkpoint()` so Model 2 retains memory of its edits across review rounds and Model 1 retains its original deep-research context when doing the senior review.
-- **Zero telephone game:** Plans and reviews are saved verbatim in Maki's per-session plugin data directory. When you choose "send review as-is", Lua feeds the exact saved review directly to Model 2—the outer session model never paraphrases or drops findings.
-- **Ground-truth diffs:** Before every Model 3 and Model 1 review, the plugin runs `git status` and `git diff` (plus newly created untracked files, while separating pre-existing dirty files) and equips both reviewers with read-only codebase tools (`read`, `grep`, `glob`, `index`, `list`).
+- **Persisted subagent checkpoints:** Maki's built-in `task` tool deletes saved transcripts on success. `maki-triad` uses `maki.agent.session()`, `Session:save_to()`, and `maki.agent.load_checkpoint()` so implementers retain memory of their edits across review rounds (and in 2-model Duo mode, carry Stage 1 research straight into Stage 2 implementation) and Model 1 retains its original deep-research context for senior reviews.
+- **Zero telephone game:** Plans and reviews are saved verbatim in Maki's per-session plugin data directory. When you choose "send review as-is", Lua feeds the exact saved review directly to the implementer—the outer session model never paraphrases or drops findings.
+- **Ground-truth diffs:** Before every review, the plugin runs `git status` and `git diff` (plus newly created untracked files, while separating pre-existing dirty files) and equips reviewers with read-only codebase tools (`read`, `grep`, `glob`, `index`, `list`).
 - **ACP-native UX:** Never calls TUI-only APIs (`maki.model.set`, `maki.ui.open_win`, or Lua slash commands). Automatically detects whether your editor supports ACP form elicitation (`question` tool) and falls back cleanly to normal chat pauses if not—or if you dismiss a form to inspect diffs and type a longer review in chat.
 - **Resumable on failure:** Every completed stage and checkpoint is saved atomically. If a provider errors or you cancel mid-run, `retry` picks up from the failed stage without re-running completed stages.
 
@@ -100,12 +135,12 @@ Built specifically for **Maki over ACP** in **Zed** and **JetBrains IDEs**, whil
 ## Prerequisites
 
 1. **Maki `0.8.2` or newer** (`maki --version`).
-2. **Authenticate the providers** for all 3 models you plan to use:
+2. **Authenticate the providers** for the 2 or 3 models you plan to use:
    - Via OAuth/login: `maki auth login <provider>` (e.g. `openai`, `copilot`)
    - Or via API key environment variables (e.g. `MISTRAL_API_KEY` from [Mistral AI](https://mistral.ai), `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `ZHIPU_API_KEY`, `OLLAMA_HOST`, or custom endpoints in `~/.config/maki/providers.toml`).
-3. Ensure none of your 3 chosen models are blocked by `provider.allowed_models` or `provider.excluded_models` in `~/.config/maki/init.lua`.
+3. Ensure none of your chosen models are blocked by `provider.allowed_models` or `provider.excluded_models` in `~/.config/maki/init.lua`.
 
-> `triad_start` validates all 3 `provider/model-id` specs upfront before running Model 1, so typos or unauthenticated providers fail immediately at zero token cost.
+> `triad_start` validates all active `provider/model-id` specs upfront before running Stage 1, so typos or unauthenticated providers fail immediately at zero token cost.
 
 ---
 
@@ -204,7 +239,11 @@ To scope the command (`/project:triad`) and skill to a single repository instead
 
 ## Configuration
 
-Add the `plugins["maki-triad"]` block to `~/.config/maki/init.lua` (Windows: `%APPDATA%\maki\init.lua`):
+Add the `plugins["maki-triad"]` block to `~/.config/maki/init.lua` (Windows: `%APPDATA%\maki\init.lua`).
+
+### 3-Model Triad Configuration
+
+When all 3 models (`architect_model`, `implementer_model`, `reviewer_model`) are configured, `maki-triad` automatically runs in **3-model Triad mode**:
 
 ```lua
 maki.setup({
@@ -216,7 +255,7 @@ maki.setup({
 
   plugins = {
     ["maki-triad"] = {
-      -- Required defaults (each can be a different provider: "provider/model-id")
+      -- Each can be a different provider ("provider/model-id")
       architect_model = "mistral/mistral-large-latest", -- Model 1: deep research + senior review (https://mistral.ai)
       implementer_model = "deepseek/deepseek-chat",     -- Model 2: implementation + refinements
       reviewer_model = "google/gemini-2.5-flash",       -- Model 3: initial peer review
@@ -228,8 +267,8 @@ maki.setup({
 
       -- Optional checkpoint & artifact settings
       interaction = "auto",        -- "auto" (ACP question form if supported, else chat) | "question" | "chat"
-      pause_after_plan = false,    -- true: review/edit Model 1's plan before Model 2 edits files
-      auto_initial_review = true,  -- true: automatically run Model 3 right after Model 2 implements
+      pause_after_plan = false,    -- true: review/edit Stage 1's plan before editing files
+      auto_initial_review = true,  -- true: automatically run the reviewer right after implementation
       max_diff_bytes = 65536,      -- cap inline git diff in review prompts (reviewers still have read/grep/index)
       -- save_artifacts_dir = ".maki/triad", -- optional: also write plan & reviews into the workspace so you can open them in editor tabs
     },
@@ -237,17 +276,41 @@ maki.setup({
 })
 ```
 
+### 2-Model Duo Configuration (Optional)
+
+If you only want **2 models**—**one Researcher + Implementer** and **one Reviewer**—simply omit `architect_model` (or omit `implementer_model`) and provide `reviewer_model`:
+
+```lua
+maki.setup({
+  always_thinking = "adaptive",
+
+  plugins = {
+    ["maki-triad"] = {
+      -- With only 2 models set, mode = "auto" automatically uses 2-model Duo mode:
+      implementer_model = "deepseek/deepseek-chat",     -- Model 1: research & plan -> implement -> refine
+      reviewer_model = "mistral/mistral-large-latest",  -- Model 2: independent diff review (https://mistral.ai)
+
+      implementer_thinking = "medium",
+      reviewer_thinking = "high",
+      interaction = "auto",
+    },
+  },
+})
+```
+
+*(You can also keep all 3 defaults configured globally and switch to 2-model mode for a specific project via `mode = "duo"` in `.maki/init.lua`, or for a single run via `mode=duo` in your `/user:triad` prompt.)*
+
 > **Note on `maki.pack.add` with a custom `load` hook:** If you prefer passing config directly inside `maki.pack.add` instead of `plugins["maki-triad"]`, `require("maki_triad").setup(opts)` accepts both flat keys (`architect_model`, ...) and nested tables (`models = { architect = ..., implementer = ..., reviewer = ... }`, `thinking = { ... }`, `mcp = { ... }`).
 
 ### Multi-Provider Setup Examples
 
-Any provider configured in Maki (`mistral` via [Mistral AI](https://mistral.ai), `openai`, `google`, `deepseek`, `openrouter`, `zai`, `copilot`, `ollama`, `llamacpp`, custom `providers.toml` endpoints) can fill any of the 3 roles:
+Any provider configured in Maki (`mistral` via [Mistral AI](https://mistral.ai), `openai`, `google`, `deepseek`, `openrouter`, `zai`, `copilot`, `ollama`, `llamacpp`, custom `providers.toml` endpoints) can fill any role:
 
-| Role | Cloud Trio | Hybrid Local (Ollama) | Budget Trio |
+| Role | Cloud Trio (3-Model) | Hybrid Local (3-Model) | 2-Model Duo |
 | --- | --- | --- | --- |
-| **Model 1** (`architect_model`) | `mistral/mistral-large-latest` | `openai/gpt-5.4` | `google/gemini-2.5-pro` |
-| **Model 2** (`implementer_model`) | `deepseek/deepseek-chat` | `ollama/qwen2.5-coder:32b` | `zai/glm-4.7` |
-| **Model 3** (`reviewer_model`) | `google/gemini-2.5-flash` | `mistral/devstral-small` | `mistral/mistral-small-latest` |
+| **Architect** (`architect_model`) | `mistral/mistral-large-latest` | `openai/gpt-5.4` | _(omitted)_ |
+| **Implementer** (`implementer_model`) | `deepseek/deepseek-chat` | `ollama/qwen2.5-coder:32b` | `deepseek/deepseek-chat` *(also researches)* |
+| **Reviewer** (`reviewer_model`) | `google/gemini-2.5-flash` | `mistral/devstral-small` | `mistral/mistral-large-latest` |
 
 ### Per-Project Overrides
 
@@ -278,18 +341,19 @@ maki trust add
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `architect_model` | `string` | `nil` | Model 1 (`provider/model-id`): deep research, outline, and final senior review. |
-| `implementer_model` | `string` | `nil` | Model 2 (`provider/model-id`): implementation and review-driven refinement. |
-| `reviewer_model` | `string` | `nil` | Model 3 (`provider/model-id`): initial peer review of Model 2's diff. |
+| `mode` | `string` | `"auto"` | `"auto"` (3-model `triad` if all 3 models are set; 2-model `duo` if `reviewer_model` + one of `implementer_model`/`architect_model` is set), `"triad"`, or `"duo"`. |
+| `architect_model` | `string` | `nil` | Model 1 (`provider/model-id`) in 3-model mode (research, outline, senior review); in 2-model mode, optional alias for the researcher+implementer if `implementer_model` is omitted. |
+| `implementer_model` | `string` | `nil` | Model 2 (`provider/model-id`) in 3-model mode, or Model 1 (researcher+implementer) in 2-model mode. |
+| `reviewer_model` | `string` | `nil` | Reviewer (`provider/model-id`): Model 3 (peer reviewer) in 3-model mode, or Model 2 (reviewer) in 2-model mode. |
 | `architect_thinking` | `string` | `nil` | Optional thinking level or token budget for Model 1. |
-| `implementer_thinking` | `string` | `nil` | Optional thinking level or token budget for Model 2. |
-| `reviewer_thinking` | `string` | `nil` | Optional thinking level or token budget for Model 3. |
+| `implementer_thinking` | `string` | `nil` | Optional thinking level or token budget for the implementer (or researcher+implementer in 2-model mode). |
+| `reviewer_thinking` | `string` | `nil` | Optional thinking level or token budget for the reviewer. |
 | `interaction` | `string` | `"auto"` | `"auto"` (native ACP `question` form when supported, else chat pause), `"question"`, or `"chat"`. |
-| `pause_after_plan` | `boolean` | `false` | Pause after Model 1's research/outline for approval or plan revision before Model 2 starts editing. |
-| `auto_initial_review` | `boolean` | `true` | Automatically run Model 3 peer review immediately after Model 2 finishes initial implementation. |
-| `include_mcp_architect` | `boolean` | `false` | Expose session MCP tools to Model 1 subagents. |
-| `include_mcp_implementer` | `boolean` | `false` | Expose session MCP tools to Model 2 subagents. |
-| `include_mcp_reviewer` | `boolean` | `false` | Expose session MCP tools to Model 3 subagents. |
+| `pause_after_plan` | `boolean` | `false` | Pause after Stage 1's research/outline for approval or plan revision before editing files. |
+| `auto_initial_review` | `boolean` | `true` | Automatically run the reviewer immediately after initial implementation finishes. |
+| `include_mcp_architect` | `boolean` | `false` | Expose session MCP tools to the architect (or researcher+implementer in 2-model mode). |
+| `include_mcp_implementer` | `boolean` | `false` | Expose session MCP tools to the implementer. |
+| `include_mcp_reviewer` | `boolean` | `false` | Expose session MCP tools to the reviewer. |
 | `max_diff_bytes` | `integer` | `65536` | Max bytes of inline `git diff` + new untracked files embedded in review prompts (min `4096`). |
 | `save_artifacts_dir` | `string` | `nil` | Optional workspace-relative directory (e.g. `".maki/triad"`) to mirror Markdown plan & review files. |
 
@@ -354,13 +418,19 @@ Use the Triad workflow to fix the deadlocks in the job scheduler and add regress
 
 #### 3. With Per-Run Overrides
 
-Override any of the 3 models, thinking levels, or flags for a single run directly in your prompt:
+Override the mode (`triad` or `duo`), models, thinking levels, or flags for a single run directly in your prompt:
 
 ```text
 /user:triad Refactor the SQLite migration runner (pause_after_plan=true, architect_model=openai/gpt-5.4, implementer_model=ollama/qwen2.5-coder:32b, reviewer_model=mistral/devstral-small)
 ```
 
-While Model 2 (Implementer) runs, any file edits or shell commands requiring approval appear as normal permission prompts in Zed/JetBrains prefixed with `triad:implementer (<provider/model>)`.
+Or run a lighter **2-model Duo** pass (one researcher + implementer, one reviewer) even when 3 defaults are configured:
+
+```text
+/user:triad Add CSV export for usage reports (mode=duo, implementer_model=deepseek/deepseek-chat, reviewer_model=mistral/mistral-large-latest)
+```
+
+While the implementer runs, any file edits or shell commands requiring approval appear as normal permission prompts in Zed/JetBrains prefixed with `triad:implementer (<provider/model>)` (or `duo:implementer (<provider/model>)`).
 
 ---
 

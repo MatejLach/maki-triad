@@ -6,14 +6,22 @@ local M = {}
 local MAX_EMPTY_NUDGES = 2
 local EMPTY_NUDGE = "You finished without providing your written response. Reply now with the complete requested output."
 
---- Validate all three provider/model specs upfront before spending any tokens.
-function M.validate_models(host, ctx, models)
+--- Validate all active provider/model specs upfront before spending any tokens.
+function M.validate_models(host, ctx, models, mode)
   local resolved = {}
-  local roles = {
-    { key = "architect", label = "Model 1 (architect_model)" },
-    { key = "implementer", label = "Model 2 (implementer_model)" },
-    { key = "reviewer", label = "Model 3 (reviewer_model)" },
-  }
+  local roles
+  if mode == "duo" then
+    roles = {
+      { key = "implementer", label = "Model 1 (Researcher + Implementer)" },
+      { key = "reviewer", label = "Model 2 (Reviewer)" },
+    }
+  else
+    roles = {
+      { key = "architect", label = "Model 1 (architect_model)" },
+      { key = "implementer", label = "Model 2 (implementer_model)" },
+      { key = "reviewer", label = "Model 3 (reviewer_model)" },
+    }
+  end
 
   for _, role in ipairs(roles) do
     local spec = models[role.key]

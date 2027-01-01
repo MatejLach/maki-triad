@@ -52,16 +52,28 @@ local function format_tokens(n)
   return tostring(n)
 end
 
+local function is_duo(state)
+  return state and state.mode == "duo"
+end
+
 function M.format_usage_table(state)
   local rows = {
     "| Role | Model | Runs | Turns | Tools | Input | Output | Time |",
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
   }
-  local order = {
-    { key = "architect", label = "Model 1 (Architect)" },
-    { key = "implementer", label = "Model 2 (Implementer)" },
-    { key = "reviewer", label = "Model 3 (Peer Reviewer)" },
-  }
+  local order
+  if is_duo(state) then
+    order = {
+      { key = "implementer", label = "Model 1 (Researcher + Implementer)" },
+      { key = "reviewer", label = "Model 2 (Reviewer)" },
+    }
+  else
+    order = {
+      { key = "architect", label = "Model 1 (Architect)" },
+      { key = "implementer", label = "Model 2 (Implementer)" },
+      { key = "reviewer", label = "Model 3 (Peer Reviewer)" },
+    }
+  end
   for _, item in ipairs(order) do
     local t = (state.totals and state.totals[item.key]) or {}
     table.insert(
@@ -154,12 +166,17 @@ local function render_gate_directive(opts)
   return table.concat(lines, "\n")
 end
 
---- Gate 0 (optional): Pause right after Model 1's Research & Plan.
+--- Gate 0 (optional): Pause right after Stage 1 Research & Plan.
 function M.plan_gate(state, use_question)
+  local duo = is_duo(state)
   local sections = {
-    string.format("# Triad Stage 1 Complete — Research & Plan (Rev %d)", state.plan_revision),
-    string.format("- **Architect (Model 1):** `%s`", state.models.architect),
-    string.format("- **Next:** Implementer `%s` → Peer Reviewer `%s`", state.models.implementer, state.models.reviewer),
+    string.format("# %s Stage 1 Complete — Research & Plan (Rev %d)", duo and "Triad (2-Model Duo)" or "Triad", state.plan_revision),
+    duo
+        and string.format("- **Researcher + Implementer (Model 1):** `%s`", state.models.implementer)
+      or string.format("- **Architect (Model 1):** `%s`", state.models.architect),
+    duo
+        and string.format("- **Next:** Model 1 implements → Reviewer (Model 2) `%s`", state.models.reviewer)
+      or string.format("- **Next:** Implementer `%s` → Peer Reviewer `%s`", state.models.implementer, state.models.reviewer),
     state.artifacts.plan and ("- **Saved plan:** `" .. state.artifacts.plan .. "`") or nil,
     "",
     "## Research & Implementation Outline (Model 1)",
@@ -173,11 +190,15 @@ function M.plan_gate(state, use_question)
       present_label = "Model 1's Research & Implementation Outline",
       header = "Plan",
       prompt = "How would you like to proceed with Model 1's implementation plan?",
-      notes_prompt = "Optional: extra notes for Model 2 (implementer) or revision feedback for Model 1 (architect).",
+      notes_prompt = duo
+          and "Optional: extra notes for Model 1 (implementation) or revision feedback for the plan."
+        or "Optional: extra notes for Model 2 (implementer) or revision feedback for Model 1 (architect).",
       options = {
         {
           label = "Approve & start implementation (Recommended)",
-          description = "Send this plan verbatim to Model 2 to implement, then run Model 3 peer review.",
+          description = duo
+              and "Have Model 1 implement this plan (resuming its research checkpoint), then run Model 2 review."
+            or "Send this plan verbatim to Model 2 to implement, then run Model 3 peer review.",
         },
         {
           label = "Revise plan with Model 1",
@@ -206,8 +227,105 @@ function M.plan_gate(state, use_question)
   return table.concat(out, "\n")
 end
 
---- Gate 1: After Model 3 Peer Review (user decides what goes back to Model 2).
+--- Gate 1: After Peer Review (3-model) or Reviewer pass (2-model duo).
 function M.peer_review_gate(state, changes, use_question)
+  if is_duo(state) then
+    local has_review = (state.peer_review_round or 0) > 0
+    local options = {}
+    local mapping_lines = {}
+    if has_review then
+      options = {
+        {
+          label = "Send review as-is to Model 1 (Recommended)",
+          description = "Forward Model 2's verbatim review to Model 1 to refine the implementation.",
+        },
+        {
+          label = "Send review + my notes to Model 1",
+          description = "Send Model 2's verbatim review plus your notes/overrides to Model 1.",
+        },
+        {
+          label = "Send only my own review to Model 1",
+          description = "Discard Model 2's review and send only your feedback to Model 1.",
+        },
+        {
+          label = "Refine & re-review with Model 2",
+          description = "Send feedback to Model 1, then have Model 2 review the updated diff again.",
+        },
+        {
+          label = "Accept as done / Stop (skip refinement)",
+          description = "Finish the workflow now without further model calls.",
+        },
+      }
+      mapping_lines = {
+        'Send review as-is to Model 1: `triad_step({ action = "refine_final", feedback_mode = "review_only" })`',
+        'Send review + user notes to Model 1: `triad_step({ action = "refine_final", feedback_mode = "review_plus_user", user_feedback = "<user notes>" })`',
+        'Send only user review to Model 1: `triad_step({ action = "refine_final", feedback_mode = "user_only", user_feedback = "<user review>" })`',
+        'Refine & re-review with Model 2: `triad_step({ action = "refine_and_peer_review", feedback_mode = "review_only" | "review_plus_user" | "user_only", user_feedback = "<optional>" })`',
+        'Accept & finish: `triad_step({ action = "complete" })`',
+      }
+    else
+      options = {
+        {
+          label = "Run Model 2 review now (Recommended)",
+          description = "Send the workspace diff to Model 2 for an independent code review.",
+        },
+        {
+          label = "Send my own feedback to Model 1",
+          description = "Send your custom instructions directly to Model 1 for refinement.",
+        },
+        {
+          label = "Accept as done / Stop",
+          description = "Finish the workflow now without further model calls.",
+        },
+      }
+      mapping_lines = {
+        'Run Model 2 review: `triad_step({ action = "peer_review" })`',
+        'Send user feedback to Model 1: `triad_step({ action = "refine_final", feedback_mode = "user_only", user_feedback = "<user feedback>" })`',
+        'Accept & finish: `triad_step({ action = "complete" })`',
+      }
+    end
+
+    local sections = {
+      has_review
+          and string.format("# Triad (2-Model Duo) — Review Complete (Round %d)", state.peer_review_round)
+        or string.format("# Triad (2-Model Duo) — Implementation Complete (Round %d)", state.implementation_round),
+      string.format("- **Researcher + Implementer (Model 1):** `%s` (round %d, checkpoint saved)", state.models.implementer, state.implementation_round),
+      string.format("- **Reviewer (Model 2):** `%s`", state.models.reviewer),
+      "",
+      "## Workspace Changes",
+      format_changed_files_summary(changes),
+      "",
+      "## Implementer Summary (Model 1)",
+      state.latest_implementation or "_No summary recorded._",
+      "",
+      has_review and "## Review (Model 2 — Verbatim)" or nil,
+      has_review and (state.latest_peer_review or "_No review recorded._") or nil,
+      has_review and "" or nil,
+      "## Usage So Far",
+      M.format_usage_table(state),
+      "",
+      render_gate_directive({
+        use_question = use_question,
+        present_label = has_review and "Model 2's Review" or "Model 1's Implementation Summary",
+        header = "Review",
+        prompt = has_review
+            and "How should Model 1 (implementer) handle Model 2's review?"
+          or "How would you like to proceed with Model 1's implementation?",
+        notes_prompt = "Optional: your own review, notes, or overrides for Model 1 (required if choosing 'my own review' or '+ my notes').",
+        options = options,
+        mapping_lines = mapping_lines,
+      }),
+    }
+
+    local out = {}
+    for _, s in ipairs(sections) do
+      if s ~= nil then
+        table.insert(out, s)
+      end
+    end
+    return table.concat(out, "\n")
+  end
+
   local sections = {
     string.format(
       "# Triad Checkpoint 1 — Peer Review Complete (Round %d)",
@@ -337,14 +455,68 @@ end
 
 --- Post-final refinement summary (user can accept or trigger another loop).
 function M.final_confirm(state, changes, use_question)
+  local duo = is_duo(state)
+  local impl_label = duo and "Model 1" or "Model 2"
+  local options, mapping_lines
+  if duo then
+    options = {
+      {
+        label = "Accept & finish (Recommended)",
+        description = "Mark the workflow complete.",
+      },
+      {
+        label = "Re-review with Model 2 (Reviewer)",
+        description = "Have Model 2 verify the updated diff before finishing.",
+      },
+      {
+        label = "Send another message to Model 1",
+        description = "Pass your notes below directly to Model 1 for another tweak.",
+      },
+    }
+    mapping_lines = {
+      'Accept & finish: `triad_step({ action = "complete" })`',
+      'Re-review with Model 2: `triad_step({ action = "peer_review" })`',
+      'Send another message to Model 1: `triad_step({ action = "refine_final", feedback_mode = "user_only", user_feedback = "<notes>" })`',
+    }
+  else
+    options = {
+      {
+        label = "Accept & finish (Recommended)",
+        description = "Mark the Triad workflow complete.",
+      },
+      {
+        label = "Re-review with Model 1 (Senior)",
+        description = "Have Model 1 verify the final diff before finishing.",
+      },
+      {
+        label = "Re-review with Model 3 (Peer)",
+        description = "Run a quick Model 3 peer review on the final diff.",
+      },
+      {
+        label = "Send another message to Model 2",
+        description = "Pass your notes below directly to Model 2 for another tweak.",
+      },
+    }
+    mapping_lines = {
+      'Accept & finish: `triad_step({ action = "complete" })`',
+      'Re-review with Model 1: `triad_step({ action = "senior_review" })`',
+      'Re-review with Model 3: `triad_step({ action = "peer_review" })`',
+      'Send another message to Model 2: `triad_step({ action = "refine_final", feedback_mode = "user_only", user_feedback = "<notes>" })`',
+    }
+  end
+
   local sections = {
-    string.format("# Triad Final Refinement Complete (Implementation Round %d)", state.implementation_round),
-    string.format("- **Implementer (Model 2):** `%s`", state.models.implementer),
+    string.format(
+      "# %s Final Refinement Complete (Implementation Round %d)",
+      duo and "Triad (2-Model Duo)" or "Triad",
+      state.implementation_round
+    ),
+    string.format("- **%s:** `%s`", duo and "Researcher + Implementer (Model 1)" or "Implementer (Model 2)", state.models.implementer),
     "",
     "## Workspace Changes",
     format_changed_files_summary(changes),
     "",
-    "## Final Implementer Summary (Model 2)",
+    string.format("## Final Implementer Summary (%s)", impl_label),
     state.latest_implementation or "_No summary recorded._",
     "",
     "## Total Usage",
@@ -352,34 +524,12 @@ function M.final_confirm(state, changes, use_question)
     "",
     render_gate_directive({
       use_question = use_question,
-      present_label = "Model 2's Final Refinement Summary",
+      present_label = impl_label .. "'s Final Refinement Summary",
       header = "Finalize",
-      prompt = "Model 2 applied the final changes. Wrap up or run another pass?",
-      notes_prompt = "Optional: further instructions for Model 2 if you want one more refinement pass.",
-      options = {
-        {
-          label = "Accept & finish (Recommended)",
-          description = "Mark the Triad workflow complete.",
-        },
-        {
-          label = "Re-review with Model 1 (Senior)",
-          description = "Have Model 1 verify the final diff before finishing.",
-        },
-        {
-          label = "Re-review with Model 3 (Peer)",
-          description = "Run a quick Model 3 peer review on the final diff.",
-        },
-        {
-          label = "Send another message to Model 2",
-          description = "Pass your notes below directly to Model 2 for another tweak.",
-        },
-      },
-      mapping_lines = {
-        'Accept & finish: `triad_step({ action = "complete" })`',
-        'Re-review with Model 1: `triad_step({ action = "senior_review" })`',
-        'Re-review with Model 3: `triad_step({ action = "peer_review" })`',
-        'Send another message to Model 2: `triad_step({ action = "refine_final", feedback_mode = "user_only", user_feedback = "<notes>" })`',
-      },
+      prompt = impl_label .. " applied the changes. Wrap up or run another pass?",
+      notes_prompt = "Optional: further instructions for " .. impl_label .. " if you want one more refinement pass.",
+      options = options,
+      mapping_lines = mapping_lines,
     }),
   }
 
@@ -388,8 +538,10 @@ end
 
 --- Workflow completed cleanly.
 function M.completed(state, changes)
+  local duo = is_duo(state)
   local sections = {
     "# Triad Workflow Complete",
+    string.format("- **Mode:** `%s` (%s)", state.mode or "triad", duo and "2-model" or "3-model"),
     string.format("- **Run ID:** `%s`", state.run_id),
     string.format("- **Task:** %s", state.task),
     "",
@@ -406,16 +558,52 @@ end
 
 --- Workflow status summary.
 function M.status(state)
+  local duo = is_duo(state)
   local lines = {
     "# Triad Workflow Status",
+    string.format("- **Mode:** `%s` (%s)", state.mode or "triad", duo and "2-model" or "3-model"),
     string.format("- **Run ID:** `%s`", state.run_id),
     string.format("- **Stage:** `%s`", state.stage or "unknown"),
     string.format("- **Task:** %s", state.task),
-    string.format("- **Model 1 (Architect):** `%s` (checkpoint: %s)", state.models.architect, tostring(state.has_architect_checkpoint)),
-    string.format("- **Model 2 (Implementer):** `%s` (round %d, checkpoint: %s)", state.models.implementer, state.implementation_round or 0, tostring(state.has_implementer_checkpoint)),
-    string.format("- **Model 3 (Peer Reviewer):** `%s` (round %d)", state.models.reviewer, state.peer_review_round or 0),
-    string.format("- **Senior Review Rounds:** %d", state.senior_review_round or 0),
   }
+  if duo then
+    table.insert(
+      lines,
+      string.format(
+        "- **Model 1 (Researcher + Implementer):** `%s` (round %d, checkpoint: %s)",
+        state.models.implementer,
+        state.implementation_round or 0,
+        tostring(state.has_implementer_checkpoint)
+      )
+    )
+    table.insert(
+      lines,
+      string.format("- **Model 2 (Reviewer):** `%s` (round %d)", state.models.reviewer, state.peer_review_round or 0)
+    )
+  else
+    table.insert(
+      lines,
+      string.format(
+        "- **Model 1 (Architect):** `%s` (checkpoint: %s)",
+        state.models.architect,
+        tostring(state.has_architect_checkpoint)
+      )
+    )
+    table.insert(
+      lines,
+      string.format(
+        "- **Model 2 (Implementer):** `%s` (round %d, checkpoint: %s)",
+        state.models.implementer,
+        state.implementation_round or 0,
+        tostring(state.has_implementer_checkpoint)
+      )
+    )
+    table.insert(
+      lines,
+      string.format("- **Model 3 (Peer Reviewer):** `%s` (round %d)", state.models.reviewer, state.peer_review_round or 0)
+    )
+    table.insert(lines, string.format("- **Senior Review Rounds:** %d", state.senior_review_round or 0))
+  end
 
   if state.last_error then
     table.insert(lines, string.format("- **Last Failed Step:** `%s` — %s", tostring(state.failed_step), state.last_error))

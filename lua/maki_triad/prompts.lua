@@ -1,7 +1,11 @@
--- Prompt builders for the 3-model Triad workflow:
---   Model 1 (Architect):  Deep research/outline + final senior review
---   Model 2 (Implementer): Guided implementation + review-driven refinement
---   Model 3 (Reviewer):   Independent peer review on ground-truth workspace diff
+-- Prompt builders for the Triad (3-model) and Duo (2-model) workflows:
+--   3-model Triad:
+--     Model 1 (Architect):  Deep research/outline + final senior review
+--     Model 2 (Implementer): Guided implementation + review-driven refinement
+--     Model 3 (Reviewer):   Independent peer review on ground-truth workspace diff
+--   2-model Duo:
+--     Model 1 (Researcher + Implementer): Research/outline -> implementation -> refinement
+--     Model 2 (Reviewer):   Independent review on ground-truth workspace diff
 
 local M = {}
 
@@ -24,6 +28,28 @@ M.REVIEWER_SYSTEM_ADDENDUM = [[
 You are Model 3 (Peer Reviewer) in a 3-model coding workflow.
 - You have read-only tools. Never attempt to edit files.
 - Review the actual diff and inspect surrounding files with read/grep/index tools to check callers, types, edge cases, and regressions.
+- Be concrete and high-signal: cite exact file:line locations and actionable fixes. Do not invent padding nitpicks when the implementation is sound.
+]]
+
+M.DUO_RESEARCHER_SYSTEM_ADDENDUM = [[
+You are Model 1 (Researcher & Implementer) in a 2-model coding workflow.
+- In this research and planning phase, you have read-only tools. Never attempt to modify files yet.
+- Produce a thorough, concrete implementation outline citing exact file paths, line ranges, symbol names, invariants, and verification commands.
+- Your outline will guide your own upcoming implementation phase and will also be given to an independent reviewer model.
+]]
+
+M.DUO_IMPLEMENTER_SYSTEM_ADDENDUM = [[
+You are Model 1 (Researcher & Implementer) in a 2-model coding workflow.
+- Implement the task following your research and implementation outline, verifying exact file contents before editing.
+- Keep changes minimal, idiomatic, and tightly scoped to the requested feature/fix.
+- Run relevant build, lint, or test commands to verify your work whenever feasible.
+- When refining code from Model 2's review (or user feedback), address every accepted point faithfully and re-run verification.
+]]
+
+M.DUO_REVIEWER_SYSTEM_ADDENDUM = [[
+You are Model 2 (Independent Reviewer) in a 2-model coding workflow.
+- You have read-only tools. Never attempt to edit files.
+- Review the actual workspace diff and inspect surrounding files with read/grep/index tools to check completeness, callers, types, edge cases, security, and regressions.
 - Be concrete and high-signal: cite exact file:line locations and actionable fixes. Do not invent padding nitpicks when the implementation is sound.
 ]]
 
@@ -66,10 +92,13 @@ local function format_workspace_changes(changes)
   return table.concat(parts, "\n")
 end
 
---- Stage 1: Model 1 deep research and implementation outline.
-function M.research_plan(task, extra_context)
+--- Stage 1: Deep research and implementation outline.
+function M.research_plan(task, extra_context, is_duo)
+  local intro = is_duo
+      and "Perform in-depth codebase research for the following task and produce a concrete implementation outline to guide your upcoming implementation and later independent code review."
+    or "Perform in-depth codebase research for the following task and produce a concrete implementation outline for a smaller implementation model."
   local sections = {
-    "Perform in-depth codebase research for the following task and produce a concrete implementation outline for a smaller implementation model.",
+    intro,
     "",
     "## Task",
     task,
@@ -93,7 +122,7 @@ Write a clear, self-contained Markdown brief with these sections:
    - Concrete design (interfaces, signatures, data flow, error handling)
    - Existing helpers/utilities to reuse
    - Things explicitly NOT to change
-4. **Edge Cases & Pitfalls** — Subtle interactions, concurrency/state concerns, backwards-compatibility constraints, or common mistakes the smaller model must avoid.
+4. **Edge Cases & Pitfalls** — Subtle interactions, concurrency/state concerns, backwards-compatibility constraints, or common mistakes to avoid.
 5. **Verification Plan** — Exact test/build/lint commands to run and specific unit/integration test cases to add or update.
 
 Use your read-only tools thoroughly before writing the outline. Do not guess file paths or APIs—verify them in the repo.]])
@@ -101,8 +130,8 @@ Use your read-only tools thoroughly before writing the outline. Do not guess fil
   return table.concat(sections, "\n")
 end
 
---- Optional Stage 1b: Model 1 revises its plan based on user feedback.
-function M.revise_plan(task, previous_plan, user_feedback, resumed)
+--- Optional Stage 1b: Revise the implementation plan based on user feedback.
+function M.revise_plan(task, previous_plan, user_feedback, resumed, is_duo)
   local sections = {}
   if resumed then
     table.insert(sections, "The user reviewed your implementation plan and requested revisions.")
@@ -113,24 +142,31 @@ function M.revise_plan(task, previous_plan, user_feedback, resumed)
   end
 
   table.insert(sections, "\n## User Feedback on Plan\n" .. user_feedback)
-  table.insert(
-    sections,
-    "\nInspect any additional files if needed, then return the **complete updated Markdown research & implementation outline** ready to hand directly to the implementation model."
-  )
+  local closing = is_duo
+      and "\nInspect any additional files if needed, then return the **complete updated Markdown research & implementation outline** ready to guide the implementation phase."
+    or "\nInspect any additional files if needed, then return the **complete updated Markdown research & implementation outline** ready to hand directly to the implementation model."
+  table.insert(sections, closing)
   return table.concat(sections, "\n")
 end
 
---- Stage 2: Model 2 initial implementation seeded with Model 1's research/outline.
-function M.implement_initial(task, plan, user_notes)
-  local sections = {
-    "Implement the requested task using the architect's research and implementation outline below as your starting guide.",
-    "",
-    "## Original Task",
-    task,
-    "",
-    "## Architect Research & Implementation Outline",
-    plan,
-  }
+--- Stage 2: Initial implementation seeded with (or resumed from) Stage 1's research/outline.
+function M.implement_initial(task, plan, user_notes, resumed)
+  local sections
+  if resumed then
+    sections = {
+      "You now have full editing and command tools. Implement the requested task following the research and implementation outline you just prepared above.",
+    }
+  else
+    sections = {
+      "Implement the requested task using the research and implementation outline below as your starting guide.",
+      "",
+      "## Original Task",
+      task,
+      "",
+      "## Research & Implementation Outline",
+      plan,
+    }
+  end
 
   if user_notes and user_notes ~= "" then
     table.insert(sections, "")
@@ -153,18 +189,19 @@ function M.implement_initial(task, plan, user_notes)
   return table.concat(sections, "\n")
 end
 
---- Stage 3 (and repeatable peer loops): Model 3 initial peer review.
-function M.peer_review(task, plan, impl_summary, changes, round_num)
+--- Stage 3 (and repeatable review loops): Reviewer pass on ground-truth workspace diff.
+function M.peer_review(task, plan, impl_summary, changes, round_num, is_duo)
+  local heading = is_duo
+      and string.format("Perform Independent Code Review Round #%d of the implementation below.", round_num or 1)
+    or string.format("Perform Peer Review Round #%d of the implementation below.", round_num or 1)
+  local plan_heading = is_duo and "## Research & Implementation Outline (Reference)" or "## Architect Outline (Reference)"
   local sections = {
-    string.format(
-      "Perform Peer Review Round #%d of the implementation below.",
-      round_num or 1
-    ),
+    heading,
     "",
     "## Original Task",
     task,
     "",
-    "## Architect Outline (Reference)",
+    plan_heading,
     plan or "(none)",
     "",
     "## Implementer's Summary",

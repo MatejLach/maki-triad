@@ -65,6 +65,7 @@ end
 function M.new_run(opts)
   return {
     version = 1,
+    mode = opts.mode or "triad",
     run_id = opts.run_id or ("triad-" .. tostring(os.time())),
     created_at = os.time(),
     updated_at = os.time(),
