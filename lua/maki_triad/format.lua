@@ -94,7 +94,7 @@ local function format_latest_activity(state)
   end
   local lines = {
     string.format("- **Stats:** %s", format_step_stats_line(entry)),
-    Trace.render_markdown(entry.calls, { max_entries = 50, expected_count = entry.tool_calls }),
+    Trace.render_markdown(entry.calls, { max_entries = 100, expected_count = entry.tool_calls }),
   }
   return table.concat(lines, "\n")
 end
@@ -755,7 +755,7 @@ function M.activity_log(state)
       string.format("## %d. `%s` (%s — `%s`)", i, tostring(entry.step), tostring(entry.role), tostring(entry.model))
     )
     table.insert(lines, "- **Stats:** " .. format_step_stats_line(entry))
-    table.insert(lines, Trace.render_markdown(entry.calls, { max_entries = 200, expected_count = entry.tool_calls }))
+    table.insert(lines, Trace.render_markdown(entry.calls, { max_entries = false, expected_count = entry.tool_calls }))
     table.insert(lines, "")
   end
   return table.concat(lines, "\n")

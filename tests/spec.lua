@@ -1535,6 +1535,8 @@ case("trace_formats_all_builtin_and_mcp_tools_and_renders_markdown", function()
     Trace.format_call("bash", { command = "rg foo src/", workdir = "crates/core" }),
     "bash (in crates/core): rg foo src/"
   )
+  local long_cmd = "sed -n '1700,1800p' crates/resonance-gui/src/theme.rs && rg -n 'render_surface_frame' crates/resonance-gui/src/ crates/resonance-core/src/ --glob '*.rs' --context 3"
+  assert_eq(Trace.format_call("bash", { command = long_cmd }), "bash: " .. long_cmd)
   assert_eq(Trace.format_call("read", { path = "src/main.rs", offset = 10, limit = 50 }), "read src/main.rs (L10-59)")
   assert_eq(Trace.format_call("read", { path = "src/main.rs", offset = 10 }), "read src/main.rs (from L10)")
   assert_eq(
@@ -1560,7 +1562,7 @@ case("trace_formats_all_builtin_and_mcp_tools_and_renders_markdown", function()
         { tool = "read", parameters = { path = "f.rs" } },
       },
     }),
-    "batch (6): read a.rs; read b.rs; read c.rs; read d.rs; read e.rs; +1 more"
+    "batch (6): read a.rs; read b.rs; read c.rs; read d.rs; read e.rs; read f.rs"
   )
   assert_eq(Trace.format_call("webfetch", { url = "https://example.com/docs" }), "webfetch https://example.com/docs")
   assert_eq(Trace.format_call("websearch", { query = "lua 5.4 manual" }), 'websearch "lua 5.4 manual"')
@@ -1570,15 +1572,20 @@ case("trace_formats_all_builtin_and_mcp_tools_and_renders_markdown", function()
   assert_eq(Trace.render_markdown({}, { expected_count = 0 }), "_No tool calls executed during this stage._")
   assert_eq(Trace.render_markdown({}, { expected_count = 4 }), "_Tool call details unavailable for this stage._")
 
-  -- Markdown rendering sanitizes backticks, marks errors, and caps output.
-  local md = Trace.render_markdown({
+  -- Markdown rendering sanitizes backticks, marks errors, supports capping and unlimited mode.
+  local sample = {
     { tool = "bash", summary = "bash: echo `hi`", is_error = false },
     { tool = "bash", summary = "bash: cargo test", is_error = true },
     { tool = "read", summary = "read a.rs", is_error = false },
-  }, { max_entries = 2 })
+  }
+  local md = Trace.render_markdown(sample, { max_entries = 2 })
   assert_contains(md, "1. `[ok]` `bash: echo 'hi'`")
   assert_contains(md, "2. `[ERR]` `bash: cargo test`")
   assert_contains(md, "and 1 more tool calls")
+
+  local md_all = Trace.render_markdown(sample, { max_entries = false })
+  assert_contains(md_all, "3. `[ok]` `read a.rs`")
+  assert_not_contains(md_all, "more tool calls")
 end)
 
 case("trace_falls_back_to_on_event_records_retries_sets_tui_lines_and_card_headers", function()
@@ -1613,9 +1620,11 @@ case("trace_falls_back_to_on_event_records_retries_sets_tui_lines_and_card_heade
   assert_contains(r1.llm_output, "1. `[ok]` `grep`")
   assert_contains(r1.llm_output, "2. `[ERR]` `bash`")
 
-  -- Verify crisp Zed/TUI card header formatters.
+  -- Verify crisp Zed/TUI card header formatters without ellipsis truncation.
   assert_eq(host._tools.triad_start.header({ task = "Add auth" }), "triad [research]: Add auth")
   assert_eq(host._tools.triad_start.header({ task = "Add auth", mode = "duo" }), "duo [research]: Add auth")
+  local long_task = "Fix a UI corruption bug in the Resonance desktop client when resizing the sidebar rapidly"
+  assert_eq(host._tools.triad_start.header({ task = long_task }), "triad [research]: " .. long_task)
   assert_eq(host._tools.triad_step.header({ action = "implement" }), "triad [implement]")
   assert_eq(host._tools.triad_step.header({ action = "peer_review" }), "triad [review]")
   assert_eq(host._tools.triad_step.header({ action = "senior_review" }), "triad [senior review]")

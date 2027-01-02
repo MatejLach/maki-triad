@@ -6,9 +6,8 @@
 
 local M = {}
 
-local MAX_INLINE_CMD_LEN = 140
-local MAX_ARG_LEN = 60
-local DEFAULT_MAX_RENDER = 50
+local MAX_GENERIC_ARG_LEN = 500
+local DEFAULT_MAX_RENDER = 100
 
 local function compact_ws(s)
   if type(s) ~= "string" then
@@ -44,7 +43,7 @@ local function first_string(tbl, keys)
   return nil
 end
 
---- Format a single tool call (name + input table) into a concise 1-line summary.
+--- Format a single tool call (name + input table) into a 1-line summary without cutting off commands.
 function M.format_call(name, input)
   name = tostring(name or "tool")
   if type(input) ~= "table" then
@@ -55,11 +54,10 @@ function M.format_call(name, input)
     local cmd = compact_ws(input.command or "")
     local workdir = first_string(input, { "workdir", "cwd" })
     if cmd == "" then
-      return workdir and ("bash (in " .. truncate(workdir, 50) .. ")") or "bash"
+      return workdir and ("bash (in " .. workdir .. ")") or "bash"
     end
-    cmd = truncate(cmd, MAX_INLINE_CMD_LEN)
     if workdir then
-      return "bash (in " .. truncate(workdir, 40) .. "): " .. cmd
+      return "bash (in " .. workdir .. "): " .. cmd
     end
     return "bash: " .. cmd
   end
@@ -77,7 +75,7 @@ function M.format_call(name, input)
   end
 
   if name == "grep" then
-    local pat = truncate(compact_ws(input.pattern or ""), MAX_ARG_LEN)
+    local pat = compact_ws(input.pattern or "")
     local path = first_string(input, { "path" })
     local glob = first_string(input, { "glob" })
     local parts = { 'grep "' .. pat .. '"' }
@@ -91,7 +89,7 @@ function M.format_call(name, input)
   end
 
   if name == "glob" then
-    local pat = truncate(compact_ws(input.pattern or ""), MAX_ARG_LEN)
+    local pat = compact_ws(input.pattern or "")
     local path = first_string(input, { "path" })
     if path then
       return string.format('glob "%s" in %s', pat, path)
@@ -135,29 +133,27 @@ function M.format_call(name, input)
     local calls = input.tool_calls or input.calls
     if type(calls) == "table" and #calls > 0 then
       local inner = {}
-      local limit = math.min(#calls, 5)
-      for i = 1, limit do
+      for i = 1, #calls do
         local c = calls[i]
         if type(c) == "table" then
           local cname = c.tool or c.name or "tool"
           local cargs = c.parameters or c.input or c.args
-          table.insert(inner, truncate(M.format_call(cname, cargs), 60))
+          table.insert(inner, M.format_call(cname, cargs))
         end
       end
-      local suffix = #calls > limit and string.format("; +%d more", #calls - limit) or ""
-      return string.format("batch (%d): %s%s", #calls, table.concat(inner, "; "), suffix)
+      return string.format("batch (%d): %s", #calls, table.concat(inner, "; "))
     end
     return "batch"
   end
 
   if name == "webfetch" then
     local url = first_string(input, { "url" })
-    return url and ("webfetch " .. truncate(url, 100)) or "webfetch"
+    return url and ("webfetch " .. url) or "webfetch"
   end
 
   if name == "websearch" then
     local q = first_string(input, { "query", "q" })
-    return q and ('websearch "' .. truncate(compact_ws(q), MAX_ARG_LEN) .. '"') or "websearch"
+    return q and ('websearch "' .. compact_ws(q) .. '"') or "websearch"
   end
 
   local keys = {}
@@ -172,9 +168,9 @@ function M.format_call(name, input)
     return name
   end
   local parts = {}
-  for i = 1, math.min(#keys, 3) do
+  for i = 1, math.min(#keys, 5) do
     local k = keys[i]
-    local val = truncate(compact_ws(tostring(input[k])), 40)
+    local val = truncate(compact_ws(tostring(input[k])), MAX_GENERIC_ARG_LEN)
     table.insert(parts, k .. "=" .. val)
   end
   return name .. "(" .. table.concat(parts, ", ") .. ")"
@@ -332,7 +328,12 @@ function M.render_markdown(calls, opts)
     return "_No tool calls executed during this stage._"
   end
 
-  local max_entries = opts.max_entries or DEFAULT_MAX_RENDER
+  local max_entries
+  if opts.max_entries == false then
+    max_entries = #calls
+  else
+    max_entries = opts.max_entries or DEFAULT_MAX_RENDER
+  end
   local limit = math.min(#calls, max_entries)
   local lines = {}
   for i = 1, limit do

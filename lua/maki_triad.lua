@@ -139,9 +139,7 @@ Always follow the "Action Required From Orchestrator" directive in the output (a
     },
     header = function(input)
       local t = (input and input.task) or ""
-      if #t > 56 then
-        t = t:sub(1, 53) .. "..."
-      end
+      t = t:gsub("\r\n", "\n"):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
       local prefix = (input and input.mode == "duo") and "duo [research]: " or "triad [research]: "
       return prefix .. t
     end,
