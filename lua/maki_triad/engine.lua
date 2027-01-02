@@ -136,7 +136,7 @@ local function run_architect_plan(host, ctx, paths, state, extra_context, overri
   state.plan_revision = (state.plan_revision or 0) + 1
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, duo and "implementer" or "architect", "research_plan", model_spec, res.metrics)
+  State.record_step(state, duo and "implementer" or "architect", "research_plan", model_spec, res.metrics, res.trace)
   State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
   return res, nil
 end
@@ -179,7 +179,7 @@ local function run_architect_revise_plan(host, ctx, paths, state, user_feedback,
   state.plan_revision = (state.plan_revision or 0) + 1
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, duo and "implementer" or "architect", "revise_plan", model_spec, res.metrics)
+  State.record_step(state, duo and "implementer" or "architect", "revise_plan", model_spec, res.metrics, res.trace)
   State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
   return res, nil
 end
@@ -216,7 +216,7 @@ local function run_implementer_initial(host, ctx, paths, state, user_notes, over
   state.has_implementer_checkpoint = res.checkpoint_saved == true
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, "implementer", "implement_initial", model_spec, res.metrics)
+  State.record_step(state, "implementer", "implement_initial", model_spec, res.metrics, res.trace)
   State.write_artifact(
     host,
     paths,
@@ -281,7 +281,7 @@ local function run_implementer_refine(host, ctx, paths, state, refine_opts, over
   state.has_implementer_checkpoint = res.checkpoint_saved == true
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, "implementer", refine_opts.step_name or "refine", model_spec, res.metrics)
+  State.record_step(state, "implementer", refine_opts.step_name or "refine", model_spec, res.metrics, res.trace)
   State.write_artifact(
     host,
     paths,
@@ -312,6 +312,7 @@ local function run_peer_review(host, ctx, paths, state, override_model, override
     extra_system = duo and Prompts.DUO_REVIEWER_SYSTEM_ADDENDUM or Prompts.REVIEWER_SYSTEM_ADDENDUM,
     message = Prompts.peer_review(state.task, state.plan, state.latest_implementation, changes, next_round, duo),
     checkpoint_path = nil,
+    transcript_path = paths.reviewer_transcript,
     load_checkpoint = false,
     save_checkpoint = false,
   })
@@ -324,7 +325,7 @@ local function run_peer_review(host, ctx, paths, state, override_model, override
   state.latest_peer_review = res.text
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, "reviewer", "peer_review", model_spec, res.metrics)
+  State.record_step(state, "reviewer", "peer_review", model_spec, res.metrics, res.trace)
   State.write_artifact(
     host,
     paths,
@@ -387,7 +388,7 @@ local function run_senior_review(host, ctx, paths, state, override_model, overri
   state.has_architect_checkpoint = res.checkpoint_saved == true
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, "architect", "senior_review", model_spec, res.metrics)
+  State.record_step(state, "architect", "senior_review", model_spec, res.metrics, res.trace)
   State.write_artifact(
     host,
     paths,
@@ -399,41 +400,52 @@ local function run_senior_review(host, ctx, paths, state, override_model, overri
   return res, changes, nil
 end
 
-local function finish_initial_implementation_and_review(host, ctx, paths, state, user_notes)
-  local _, impl_err = run_implementer_initial(host, ctx, paths, state, user_notes)
+local function finish_plan_stage(host, ctx, paths, state)
+  if state.options.pause_after_plan then
+    state.stage = STAGES.AWAITING_PLAN_APPROVAL
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
+    end
+    local use_question = Format.should_use_question(host, ctx, state.options.interaction)
+    return markdown_result(Format.plan_gate(state, use_question), "plan ready")
+  end
+
+  state.stage = STAGES.READY_FOR_IMPLEMENT
+  local _, save_err = State.save(host, paths, state)
+  if save_err then
+    return error_result(save_err)
+  end
+  return markdown_result(Format.plan_handoff(state), "research complete -> implement")
+end
+
+local function finish_initial_implementation(host, ctx, paths, state, user_notes, override_model, override_thinking)
+  local _, impl_err = run_implementer_initial(host, ctx, paths, state, user_notes, override_model, override_thinking)
   if impl_err then
     state.pending_user_notes = user_notes
     return fail_step(host, paths, state, "implement_initial", impl_err)
   end
   state.pending_user_notes = nil
-  local _, save_err = State.save(host, paths, state)
-  if save_err then
-    return error_result(save_err)
-  end
 
-  local use_question = Format.should_use_question(host, ctx, state.options.interaction)
+  local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
 
   if state.options.auto_initial_review then
-    local _, changes, rev_err = run_peer_review(host, ctx, paths, state)
-    if rev_err then
-      return fail_step(host, paths, state, "peer_review", rev_err)
-    end
-    state.stage = STAGES.AWAITING_PEER_DECISION
-    local _, save_err2 = State.save(host, paths, state)
-    if save_err2 then
-      return error_result(save_err2)
+    state.stage = STAGES.READY_FOR_PEER_REVIEW
+    local _, save_err = State.save(host, paths, state)
+    if save_err then
+      return error_result(save_err)
     end
     return markdown_result(
-      Format.peer_review_gate(state, changes, use_question),
-      "peer review #" .. tostring(state.peer_review_round)
+      Format.implement_handoff(state, changes),
+      "implemented (r" .. tostring(state.implementation_round) .. ") -> review"
     )
   end
 
-  local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+  local use_question = Format.should_use_question(host, ctx, state.options.interaction)
   state.stage = STAGES.AWAITING_PEER_DECISION
-  local _, save_err3 = State.save(host, paths, state)
-  if save_err3 then
-    return error_result(save_err3)
+  local _, save_err = State.save(host, paths, state)
+  if save_err then
+    return error_result(save_err)
   end
   return markdown_result(
     Format.peer_review_gate(state, changes, use_question),
@@ -508,22 +520,7 @@ function M.start(host, base_cfg, input, ctx)
     return fail_step(host, paths, state, "research_plan", plan_err)
   end
 
-  if state.options.pause_after_plan then
-    state.stage = STAGES.AWAITING_PLAN_APPROVAL
-    local _, save_plan_err = State.save(host, paths, state)
-    if save_plan_err then
-      return error_result(save_plan_err)
-    end
-    local use_question = Format.should_use_question(host, ctx, state.options.interaction)
-    return markdown_result(Format.plan_gate(state, use_question), "plan ready")
-  end
-
-  local _, save_plan_err = State.save(host, paths, state)
-  if save_plan_err then
-    return error_result(save_plan_err)
-  end
-
-  return finish_initial_implementation_and_review(host, ctx, paths, state, nil)
+  return finish_plan_stage(host, ctx, paths, state)
 end
 
 local function execute_refine_flow(host, ctx, paths, state, opts)
@@ -559,43 +556,30 @@ local function execute_refine_flow(host, ctx, paths, state, opts)
   end
 
   state.pending_refine = nil
-  local _, save_mid_err = State.save(host, paths, state)
-  if save_mid_err then
-    return error_result(save_mid_err)
-  end
-
-  local use_question = Format.should_use_question(host, ctx, state.options.interaction)
+  local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
 
   if opts.follow_up == "senior_review" then
-    local _, changes, rev_err = run_senior_review(host, ctx, paths, state)
-    if rev_err then
-      return fail_step(host, paths, state, "senior_review", rev_err)
-    end
-    state.stage = STAGES.AWAITING_SENIOR_DECISION
+    state.stage = STAGES.READY_FOR_SENIOR_REVIEW
     local _, save_err = State.save(host, paths, state)
     if save_err then
       return error_result(save_err)
     end
     return markdown_result(
-      Format.senior_review_gate(state, changes, use_question),
-      "senior review #" .. tostring(state.senior_review_round)
+      Format.refine_handoff(state, changes, "senior_review"),
+      "refined (r" .. tostring(state.implementation_round) .. ") -> senior review"
     )
   elseif opts.follow_up == "peer_review" then
-    local _, changes, rev_err = run_peer_review(host, ctx, paths, state)
-    if rev_err then
-      return fail_step(host, paths, state, "peer_review", rev_err)
-    end
-    state.stage = STAGES.AWAITING_PEER_DECISION
+    state.stage = STAGES.READY_FOR_PEER_REVIEW
     local _, save_err = State.save(host, paths, state)
     if save_err then
       return error_result(save_err)
     end
     return markdown_result(
-      Format.peer_review_gate(state, changes, use_question),
-      "peer review #" .. tostring(state.peer_review_round)
+      Format.refine_handoff(state, changes, "peer_review"),
+      "refined (r" .. tostring(state.implementation_round) .. ") -> review"
     )
   else
-    local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
+    local use_question = Format.should_use_question(host, ctx, state.options.interaction)
     state.stage = STAGES.AWAITING_FINAL_CONFIRM
     local _, save_err = State.save(host, paths, state)
     if save_err then
@@ -608,7 +592,7 @@ local function execute_refine_flow(host, ctx, paths, state, opts)
   end
 end
 
---- Advance the active Triad workflow according to the user's decision.
+--- Advance the active Triad workflow according to the user's decision or stage handoff.
 function M.step(host, _base_cfg, input, ctx)
   input = input or {}
   local action = trim(input.action)
@@ -680,19 +664,7 @@ function M.step(host, _base_cfg, input, ctx)
       if plan_err then
         return fail_step(host, paths, state, "research_plan", plan_err)
       end
-      if state.options.pause_after_plan then
-        state.stage = STAGES.AWAITING_PLAN_APPROVAL
-        local _, save_err = State.save(host, paths, state)
-        if save_err then
-          return error_result(save_err)
-        end
-        return markdown_result(Format.plan_gate(state, use_question), "plan ready")
-      end
-      local _, save_err = State.save(host, paths, state)
-      if save_err then
-        return error_result(save_err)
-      end
-      return finish_initial_implementation_and_review(host, ctx, paths, state, nil)
+      return finish_plan_stage(host, ctx, paths, state)
     elseif failed == "revise_plan" then
       local fb = state.pending_plan_feedback or trim(input.user_feedback)
       if not fb then
@@ -710,7 +682,7 @@ function M.step(host, _base_cfg, input, ctx)
       end
       return markdown_result(Format.plan_gate(state, use_question), "plan rev " .. tostring(state.plan_revision))
     elseif failed == "implement_initial" then
-      return finish_initial_implementation_and_review(host, ctx, paths, state, state.pending_user_notes)
+      return finish_initial_implementation(host, ctx, paths, state, state.pending_user_notes, override_model, override_thinking)
     elseif failed == "peer_review" then
       local _, changes, rev_err = run_peer_review(host, ctx, paths, state, override_model, override_thinking)
       if rev_err then
@@ -723,7 +695,7 @@ function M.step(host, _base_cfg, input, ctx)
       end
       return markdown_result(
         Format.peer_review_gate(state, changes, use_question),
-        "peer review #" .. tostring(state.peer_review_round)
+        (is_duo(state) and "review #" or "peer review #") .. tostring(state.peer_review_round)
       )
     elseif failed == "senior_review" then
       local _, changes, rev_err = run_senior_review(host, ctx, paths, state, override_model, override_thinking)
@@ -761,11 +733,16 @@ function M.step(host, _base_cfg, input, ctx)
     return error_result("workflow was cancelled; call `triad_start` to begin a new run")
   end
 
-  if action == "approve_plan" then
-    if state.stage ~= STAGES.AWAITING_PLAN_APPROVAL then
-      return error_result('approve_plan is only valid when awaiting_plan_approval (current stage: "' .. tostring(state.stage) .. '")')
+  if action == "implement" or action == "approve_plan" then
+    if state.stage ~= STAGES.READY_FOR_IMPLEMENT and state.stage ~= STAGES.AWAITING_PLAN_APPROVAL then
+      return error_result(
+        action
+          .. ' is only valid when ready_for_implement or awaiting_plan_approval (current stage: "'
+          .. tostring(state.stage)
+          .. '")'
+      )
     end
-    return finish_initial_implementation_and_review(host, ctx, paths, state, trim(input.user_feedback))
+    return finish_initial_implementation(host, ctx, paths, state, trim(input.user_feedback), override_model, override_thinking)
   end
 
   if action == "revise_plan" then
@@ -923,7 +900,7 @@ function M.step(host, _base_cfg, input, ctx)
   return error_result(
     'unknown action "'
       .. action
-      .. '". Valid actions: approve_plan, revise_plan, refine_and_senior_review, refine_and_peer_review, '
+      .. '". Valid actions: implement, approve_plan, revise_plan, refine_and_senior_review, refine_and_peer_review, '
       .. "senior_review, peer_review, refine_final, refine_and_re_senior_review, retry, complete, cancel"
   )
 end
@@ -947,6 +924,9 @@ function M.status(host, input, ctx)
 
   local artifact = trim(input.artifact)
   if artifact then
+    if artifact == "activity" then
+      return markdown_result(Format.activity_log(state), "activity")
+    end
     local map = {
       plan = state.plan,
       implementation = state.latest_implementation,
@@ -955,7 +935,7 @@ function M.status(host, input, ctx)
     }
     if map[artifact] == nil then
       return error_result(
-        'artifact "' .. artifact .. '" is not available (valid keys: plan, implementation, peer_review, senior_review)'
+        'artifact "' .. artifact .. '" is not available (valid keys: plan, implementation, peer_review, senior_review, activity)'
       )
     end
     return markdown_result(map[artifact], artifact)

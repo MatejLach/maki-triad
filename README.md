@@ -127,8 +127,9 @@ Built specifically for **Maki over ACP** in **Zed** and **JetBrains IDEs**, whil
 - **Persisted subagent checkpoints:** Maki's built-in `task` tool deletes saved transcripts on success. `maki-triad` uses `maki.agent.session()`, `Session:save_to()`, and `maki.agent.load_checkpoint()` so implementers retain memory of their edits across review rounds (and in 2-model Duo mode, carry Stage 1 research straight into Stage 2 implementation) and Model 1 retains its original deep-research context for senior reviews.
 - **Zero telephone game:** Plans and reviews are saved verbatim in Maki's per-session plugin data directory. When you choose "send review as-is", Lua feeds the exact saved review directly to the implementer—the outer session model never paraphrases or drops findings.
 - **Ground-truth diffs:** Before every review, the plugin runs `git status` and `git diff` (plus newly created untracked files, while separating pre-existing dirty files) and equips reviewers with read-only codebase tools (`read`, `grep`, `glob`, `index`, `list`).
+- **Stage-by-stage ACP progress & full command traces:** Each model stage (`research`, `implement`, `review`, `refine`, `senior review`) runs in its own tool card and returns a full chronological activity log of **every** tool call and command the subagent executed (including read-only and auto-allowed `bash` commands from `permissions.toml` / `maki-sandbox-guard`), with brief live progress updates streamed in chat between stages.
 - **ACP-native UX:** Never calls TUI-only APIs (`maki.model.set`, `maki.ui.open_win`, or Lua slash commands). Automatically detects whether your editor supports ACP form elicitation (`question` tool) and falls back cleanly to normal chat pauses if not—or if you dismiss a form to inspect diffs and type a longer review in chat.
-- **Resumable on failure:** Every completed stage and checkpoint is saved atomically. If a provider errors or you cancel mid-run, `retry` picks up from the failed stage without re-running completed stages.
+- **Resumable on failure:** Every completed stage and checkpoint is saved atomically. If a provider errors or you cancel mid-run, `retry` picks up from the failed stage without re-running completed stages (and includes the commands executed before failure).
 
 ---
 
@@ -436,7 +437,7 @@ While the implementer runs, any file edits or shell commands requiring approval 
 
 ### Checkpoint 1: After Model 3's Initial Peer Review
 
-By default (`pause_after_plan = false`, `auto_initial_review = true`), `triad_start` runs **Model 1 (Research/Plan) → Model 2 (Implement) → Model 3 (Peer Review)** and then displays Model 3's full review verbatim in Markdown along with the changed file list and per-model token usage.
+By default (`pause_after_plan = false`, `auto_initial_review = true`), the workflow automatically steps through three separate tool cards—**`triad_start` (Model 1 Research/Plan) → `triad_step("implement")` (Model 2 Implement) → `triad_step("peer_review")` (Model 3 Peer Review)**—posting a brief live progress update and full per-stage command/tool trace after each model finishes, and then displays Model 3's full review verbatim in Markdown along with the changed file list and per-model token usage.
 
 - **If your editor supports ACP form elicitation** (or in Maki TUI), a native 2-field form pops up right beneath the review:
   1. **Decision** — pick one of:
@@ -493,8 +494,8 @@ Nothing locks you into a single pass:
 
 ### Inspecting Status & Saved Artifacts
 
-- Ask `"Show triad status"` (calls `triad_status`) to see the current stage, active models, checkpoint flags, token/turn/duration table across all 3 providers, and saved artifact paths.
-- Ask `"Show the saved plan verbatim"` or `"Show the peer review again"` (calls `triad_status({ artifact = "plan" | "implementation" | "peer_review" | "senior_review" })`).
+- Ask `"Show triad status"` (calls `triad_status`) to see the current stage, active models, checkpoint flags, completed stage timeline, token/turn/duration table across all providers, and saved artifact paths.
+- Ask `"Show the saved plan verbatim"`, `"Show the peer review again"`, or `"Show all triad commands/activity"` (calls `triad_status({ artifact = "plan" | "implementation" | "peer_review" | "senior_review" | "activity" })`).
 - If you set `save_artifacts_dir = ".maki/triad"` in `init.lua`, every stage also mirrors its Markdown output (`01-plan-r1.md`, `02-implementation-r1.md`, `03-peer-review-r1.md`, `04-refinement-r2.md`, `05-senior-review-r1.md`) directly into `.maki/triad/` so you can open them side-by-side in Zed or JetBrains tabs. (Add `.maki/triad/` to `.gitignore` if you don't want them tracked.)
 
 ---
@@ -521,22 +522,23 @@ Retry the failed Triad stage using openai/gpt-5.4-mini instead
 
 | Tool | Purpose |
 | --- | --- |
-| `triad_start` | Validate all 3 models, snapshot git baseline, run Model 1 research/plan, and (unless `pause_after_plan = true`) run Model 2 implementation + Model 3 initial peer review. |
-| `triad_step` | Advance the active workflow, execute a repeatable review/refine loop, retry a failed stage, complete, or cancel. |
-| `triad_status` | Show current stage, models, checkpoint status, usage table, and artifact paths — or read a saved artifact verbatim. |
+| `triad_start` | Validate active models, snapshot git baseline, run Stage 1 (Research & Plan) with full command trace, and return either a plan gate (`pause_after_plan = true`) or an Auto-Advance handoff to `implement`. |
+| `triad_step` | Run one model stage (`implement`, `peer_review`, `senior_review`, or refinement with Auto-Advance handoff), retry a failed stage, complete, or cancel. |
+| `triad_status` | Show current stage, models, checkpoint status, completed stage timeline, usage table, and artifact paths — or read a saved artifact verbatim (including `activity`). |
 
 ### `triad_step` Actions
 
 | Action | Behavior |
 | --- | --- |
-| `approve_plan` | From plan gate: launch Model 2 initial implementation (+ Model 3 peer review if `auto_initial_review = true`). |
+| `implement` | Run Stage 2 initial implementation on the implementer model, then auto-hand off to `peer_review` (when `auto_initial_review = true`). |
+| `approve_plan` | From plan gate: launch Stage 2 initial implementation (accepts optional `user_feedback` notes) and auto-hand off to `peer_review`. |
 | `revise_plan` | From plan gate: resume Model 1 with `user_feedback` to revise the research/plan. |
-| `refine_and_senior_review` | Resume Model 2 with peer review / user feedback, then resume Model 1 for Senior Review. |
-| `refine_and_peer_review` | Resume Model 2 with feedback, then run another Model 3 Peer Review loop. |
+| `refine_and_senior_review` | Resume Model 2 with peer review / user feedback, then auto-hand off to `senior_review`. |
+| `refine_and_peer_review` | Resume the implementer with feedback, then auto-hand off to `peer_review`. |
 | `senior_review` | Send current workspace diff directly to Model 1 (resumed from research checkpoint) for Senior Review. |
-| `peer_review` | Run or re-run Model 3 Peer Review on the current workspace diff. |
-| `refine_final` | Resume Model 2 with senior review / user message for final fixes, then confirm completion. |
-| `refine_and_re_senior_review` | Resume Model 2 with feedback, then resume Model 1 for another Senior Review pass. |
+| `peer_review` | Run or re-run the reviewer model on the current workspace diff. |
+| `refine_final` | Resume the implementer with senior/peer review or user message for final fixes, then confirm completion. |
+| `refine_and_re_senior_review` | Resume Model 2 with senior review / user feedback, then auto-hand off to `senior_review`. |
 | `retry` | Resume from the last failed/cancelled stage without repeating completed stages. |
 | `complete` | Accept current workspace changes and mark the workflow complete. |
 | `cancel` | Stop the workflow without modifying files or making further model calls. |

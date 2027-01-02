@@ -7,7 +7,10 @@ local M = {}
 
 M.STAGES = {
   AWAITING_PLAN_APPROVAL = "awaiting_plan_approval",
+  READY_FOR_IMPLEMENT = "ready_for_implement",
+  READY_FOR_PEER_REVIEW = "ready_for_peer_review",
   AWAITING_PEER_DECISION = "awaiting_peer_decision",
+  READY_FOR_SENIOR_REVIEW = "ready_for_senior_review",
   AWAITING_SENIOR_DECISION = "awaiting_senior_decision",
   AWAITING_FINAL_CONFIRM = "awaiting_final_confirm",
   FAILED = "failed",
@@ -18,6 +21,7 @@ M.STAGES = {
 local STATE_FILE = "state.json"
 local ARCHITECT_CHECKPOINT = "architect.checkpoint.json"
 local IMPLEMENTER_CHECKPOINT = "implementer.checkpoint.json"
+local REVIEWER_TRANSCRIPT = "reviewer.transcript.json"
 
 local function sanitize_segment(s)
   return tostring(s or "default"):gsub("[^%w_%-]", "_")
@@ -58,6 +62,7 @@ function M.paths(host, dir)
     state = host.fs.joinpath(dir, STATE_FILE),
     architect_checkpoint = host.fs.joinpath(dir, ARCHITECT_CHECKPOINT),
     implementer_checkpoint = host.fs.joinpath(dir, IMPLEMENTER_CHECKPOINT),
+    reviewer_transcript = host.fs.joinpath(dir, REVIEWER_TRANSCRIPT),
   }
 end
 
@@ -115,8 +120,9 @@ function M.new_run(opts)
 end
 
 --- Accumulate subagent usage stats into the workflow totals and append a history record.
-function M.record_step(state, role, step_name, model_spec, metrics)
+function M.record_step(state, role, step_name, model_spec, metrics, trace)
   metrics = metrics or {}
+  trace = trace or {}
   local bucket = state.totals[role]
   if bucket then
     bucket.runs = (bucket.runs or 0) + 1
@@ -126,22 +132,27 @@ function M.record_step(state, role, step_name, model_spec, metrics)
     bucket.output_tokens = (bucket.output_tokens or 0) + (metrics.output_tokens or 0)
     bucket.duration_ms = (bucket.duration_ms or 0) + (metrics.duration_ms or 0)
   end
-  table.insert(state.history, {
+  local entry = {
     step = step_name,
     role = role,
     model = model_spec,
     timestamp = os.time(),
     turns = metrics.turns or 0,
     tool_calls = metrics.tool_calls or 0,
+    failed_tool_calls = metrics.failed_tool_calls or 0,
+    retries = metrics.retries or trace.retries or 0,
     input_tokens = metrics.input_tokens or 0,
     output_tokens = metrics.output_tokens or 0,
     duration_ms = metrics.duration_ms or 0,
-  })
+    calls = trace.calls or {},
+  }
+  table.insert(state.history, entry)
+  return entry
 end
 
---- Remove old checkpoint files before starting a brand-new workflow run in the same session.
+--- Remove old checkpoint and transcript files before starting a brand-new workflow run in the same session.
 function M.clear_checkpoints(host, paths)
-  for _, p in ipairs({ paths.architect_checkpoint, paths.implementer_checkpoint }) do
+  for _, p in ipairs({ paths.architect_checkpoint, paths.implementer_checkpoint, paths.reviewer_transcript }) do
     local _, rm_err = host.fs.rm(p, { force = true })
     if rm_err and host.log and host.log.warn then
       host.log.warn("maki-triad: could not remove old checkpoint " .. p .. ": " .. tostring(rm_err))

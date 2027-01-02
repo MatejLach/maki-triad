@@ -5,6 +5,7 @@ package.path = "./lua/?.lua;./lua/?/init.lua;" .. package.path
 
 local Config = require("maki_triad.config")
 local Git = require("maki_triad.git")
+local Trace = require("maki_triad.trace")
 local Triad = require("maki_triad")
 
 -- Minimal pure-Lua JSON encoder/decoder for the fake Maki host in tests.
@@ -314,19 +315,63 @@ local function make_fake_host(opts)
   local response_fn = opts.on_prompt
     or function(call)
       if call.name:find("architect-revise", 1, true) or call.name:find("researcher-revise", 1, true) then
-        return { text = "REVISED PLAN: Updated outline for " .. call.model_spec, stats = { turns = 2, tool_calls = 3 } }
+        return {
+          text = "REVISED PLAN: Updated outline for " .. call.model_spec,
+          stats = { turns = 2, tool_calls = 2 },
+          tool_calls = {
+            { name = "read", input = { path = "src/auth.rs", offset = 1, limit = 80 } },
+            { name = "bash", input = { command = "git status --short" } },
+          },
+        }
       elseif call.name:find("architect", 1, true) or call.name:find("duo:researcher", 1, true) then
-        return { text = "PLAN_V1: Touch src/auth.rs and src/pkce.rs; run cargo test.", stats = { turns = 3, tool_calls = 6 } }
+        return {
+          text = "PLAN_V1: Touch src/auth.rs and src/pkce.rs; run cargo test.",
+          stats = { turns = 3, tool_calls = 3 },
+          tool_calls = {
+            { name = "grep", input = { pattern = "refresh_token", path = "src" } },
+            { name = "read", input = { path = "src/auth.rs", offset = 1, limit = 120 } },
+            { name = "bash", input = { command = "git log -n 5 --oneline" } },
+          },
+        }
       elseif call.name:find("implementer-refine", 1, true) then
-        return { text = "REFINED_IMPL: Fixed all requested items and tests pass.", stats = { turns = 2, tool_calls = 4 } }
+        return {
+          text = "REFINED_IMPL: Fixed all requested items and tests pass.",
+          stats = { turns = 2, tool_calls = 2 },
+          tool_calls = {
+            { name = "edit", input = { path = "src/auth.rs" } },
+            { name = "bash", input = { command = "cargo test auth::" } },
+          },
+        }
       elseif call.name:find("implementer", 1, true) then
-        return { text = "INITIAL_IMPL: Implemented PKCE rotation in src/auth.rs and src/pkce.rs.", stats = { turns = 4, tool_calls = 9 } }
+        return {
+          text = "INITIAL_IMPL: Implemented PKCE rotation in src/auth.rs and src/pkce.rs.",
+          stats = { turns = 4, tool_calls = 3 },
+          tool_calls = {
+            { name = "read", input = { path = "src/auth.rs" } },
+            { name = "write", input = { path = "src/pkce.rs" } },
+            { name = "bash", input = { command = "cargo test --lib" } },
+          },
+        }
       elseif call.name:find("peer-reviewer", 1, true) or call.name:find("duo:reviewer", 1, true) then
-        return { text = "PEER_REVIEW_VERBATIM: NEEDS_CHANGES - check expiry edge case at src/auth.rs:42.", stats = { turns = 2, tool_calls = 3 } }
+        return {
+          text = "PEER_REVIEW_VERBATIM: NEEDS_CHANGES - check expiry edge case at src/auth.rs:42.",
+          stats = { turns = 2, tool_calls = 2 },
+          tool_calls = {
+            { name = "read", input = { path = "src/auth.rs", offset = 30, limit = 40 } },
+            { name = "bash", input = { command = "git diff --stat" } },
+          },
+        }
       elseif call.name:find("senior-reviewer", 1, true) then
-        return { text = "SENIOR_REVIEW_VERBATIM: NEEDS_CHANGES - ensure constant-time compare at src/pkce.rs:18.", stats = { turns = 2, tool_calls = 4 } }
+        return {
+          text = "SENIOR_REVIEW_VERBATIM: NEEDS_CHANGES - ensure constant-time compare at src/pkce.rs:18.",
+          stats = { turns = 2, tool_calls = 2 },
+          tool_calls = {
+            { name = "read", input = { path = "src/pkce.rs" } },
+            { name = "bash", input = { command = "cargo clippy --all-targets" } },
+          },
+        }
       end
-      return { text = "OK", stats = { turns = 1, tool_calls = 0 } }
+      return { text = "OK", stats = { turns = 1, tool_calls = 0 }, tool_calls = {} }
     end
 
   local host = {
@@ -343,6 +388,14 @@ local function make_fake_host(opts)
       response_fn = fn
     end,
   }
+
+  if opts.with_ui then
+    host.ui = {
+      buf = function(_o)
+        return { _scratch = true }
+      end,
+    }
+  end
 
   host.log = {
     debug = function(m)
@@ -577,7 +630,8 @@ local function make_fake_host(opts)
         end
         return true, nil
       end
-      function sess:prompt(message)
+      function sess:prompt(message, prompt_opts)
+        local call_idx = #session_calls + 1
         local call = {
           id = sess_id,
           name = s_opts.name,
@@ -589,16 +643,73 @@ local function make_fake_host(opts)
           prior_turns = #history_msgs,
           message = message,
           system = s_opts.system,
+          prompt_lines = prompt_opts and prompt_opts.lines or nil,
+          has_on_event = type(prompt_opts and prompt_opts.on_event) == "function",
           closed = false,
         }
         table.insert(session_calls, call)
         local res, err = response_fn(call)
+
+        local on_event = prompt_opts and prompt_opts.on_event
+        local tc_list = type(res) == "table" and res.tool_calls or nil
+        local write_tool_blocks = type(res) == "table" and not res.skip_checkpoint_tool_blocks
+
+        table.insert(history_msgs, {
+          role = "user",
+          content = { { type = "text", text = message } },
+        })
+
+        if type(res) == "table" and (res.retries or 0) > 0 and on_event then
+          for r = 1, res.retries do
+            on_event({ kind = "retry", attempt = r, delay_ms = 500, message = "rate limit" })
+          end
+        end
+
+        if type(tc_list) == "table" then
+          for idx, tc in ipairs(tc_list) do
+            local tid = tc.id or ("tc-" .. tostring(call_idx) .. "-" .. tostring(idx))
+            if on_event then
+              on_event({ kind = "tool_start", tool_id = tid, tool = tc.name })
+              on_event({ kind = "tool_done", tool_id = tid, tool = tc.name, is_error = tc.is_error == true })
+            end
+            if write_tool_blocks then
+              table.insert(history_msgs, {
+                role = "assistant",
+                content = {
+                  { type = "tool_use", id = tid, name = tc.name, input = tc.input or {} },
+                },
+              })
+              table.insert(history_msgs, {
+                role = "user",
+                content = {
+                  {
+                    type = "tool_result",
+                    tool_use_id = tid,
+                    content = tc.output or "ok",
+                    is_error = tc.is_error == true,
+                  },
+                },
+              })
+            end
+          end
+        end
+
+        if on_event then
+          on_event({ kind = "turn_complete" })
+        end
+
         if err then
+          if save_path and type(tc_list) == "table" and #tc_list > 0 and write_tool_blocks then
+            files[save_path] = Json.encode({ messages = history_msgs })
+          end
           return res, err
         end
-        table.insert(history_msgs, { role = "user", text = message })
-        table.insert(history_msgs, { role = "assistant", text = res.text })
-        if save_path then
+
+        table.insert(history_msgs, {
+          role = "assistant",
+          content = { { type = "text", text = res.text } },
+        })
+        if save_path and not res.skip_checkpoint_write then
           files[save_path] = Json.encode({ messages = history_msgs })
         end
         return {
@@ -606,7 +717,7 @@ local function make_fake_host(opts)
           input_tokens = res.input_tokens or 1200,
           output_tokens = res.output_tokens or 400,
           duration_ms = res.duration_ms or 1500,
-          stats = res.stats or { turns = 1, tool_calls = 1, failed_tool_calls = 0 },
+          stats = res.stats or { turns = 1, tool_calls = type(tc_list) == "table" and #tc_list or 0, failed_tool_calls = 0 },
         }, nil
       end
       function sess:close()
@@ -627,6 +738,11 @@ local function make_fake_host(opts)
       return false
     end,
   }
+  if opts.with_ui then
+    ctx.live_buf = function(_self, _buf)
+      return true
+    end
+  end
 
   return host, ctx
 end
@@ -724,9 +840,24 @@ case("full_6_step_multi_provider_happy_path_with_checkpoints_and_acp_elicitation
     },
     on_prompt = function(call)
       if call.name:find("architect", 1, true) then
-        return { text = "PLAN_V1: Touch src/auth.rs and src/pkce.rs; run cargo test.", stats = { turns = 3, tool_calls = 6 } }
+        return {
+          text = "PLAN_V1: Touch src/auth.rs and src/pkce.rs; run cargo test.",
+          stats = { turns = 3, tool_calls = 3 },
+          tool_calls = {
+            { name = "grep", input = { pattern = "refresh_token", path = "src" } },
+            { name = "read", input = { path = "src/auth.rs", offset = 1, limit = 120 } },
+            { name = "bash", input = { command = "git log -n 5 --oneline" } },
+          },
+        }
       elseif call.name:find("implementer-refine", 1, true) then
-        return { text = "REFINED_IMPL: Fixed all requested items and tests pass.", stats = { turns = 2, tool_calls = 4 } }
+        return {
+          text = "REFINED_IMPL: Fixed all requested items and tests pass.",
+          stats = { turns = 2, tool_calls = 2 },
+          tool_calls = {
+            { name = "edit", input = { path = "src/auth.rs" } },
+            { name = "bash", input = { command = "cargo test auth::expiry" } },
+          },
+        }
       elseif call.name:find("implementer", 1, true) then
         -- Simulate Model 2 modifying src/auth.rs and creating new untracked file src/pkce.rs.
         host._files["/repo/src/pkce.rs"] = "pub fn verify_pkce() -> bool { true }\n"
@@ -736,78 +867,111 @@ case("full_6_step_multi_provider_happy_path_with_checkpoints_and_acp_elicitation
           "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,2 +1,4 @@\n+fn rotate_token() {}\n"
         return {
           text = "INITIAL_IMPL: Implemented PKCE rotation in src/auth.rs and src/pkce.rs.",
-          stats = { turns = 4, tool_calls = 9 },
+          stats = { turns = 4, tool_calls = 3 },
+          tool_calls = {
+            { name = "read", input = { path = "src/auth.rs" } },
+            { name = "write", input = { path = "src/pkce.rs" } },
+            { name = "bash", input = { command = "cargo test --lib" } },
+          },
         }
       elseif call.name:find("peer-reviewer", 1, true) then
         return {
           text = "PEER_REVIEW_VERBATIM: NEEDS_CHANGES - check expiry edge case at src/auth.rs:42.",
-          stats = { turns = 2, tool_calls = 3 },
+          stats = { turns = 2, tool_calls = 2 },
+          tool_calls = {
+            { name = "read", input = { path = "src/auth.rs", offset = 30, limit = 40 } },
+            { name = "bash", input = { command = "git diff --stat" } },
+          },
         }
       elseif call.name:find("senior-reviewer", 1, true) then
         return {
           text = "SENIOR_REVIEW_VERBATIM: NEEDS_CHANGES - ensure constant-time compare at src/pkce.rs:18.",
-          stats = { turns = 2, tool_calls = 4 },
+          stats = { turns = 2, tool_calls = 2 },
+          tool_calls = {
+            { name = "read", input = { path = "src/pkce.rs" } },
+            { name = "bash", input = { command = "cargo clippy --all-targets" } },
+          },
         }
       end
-      return { text = "OK", stats = { turns = 1, tool_calls = 0 } }
+      return { text = "OK", stats = { turns = 1, tool_calls = 0 }, tool_calls = {} }
     end,
     has_question = true,
   })
   Triad.setup(nil, host)
 
-  -- Steps 1 -> 2 -> 3 in one start call.
+  -- Stage 1: triad_start runs ONLY Model 1 (Architect) and hands off to implement.
   local r1 = host._tools.triad_start.handler({
     task = "Add OAuth2 PKCE refresh token rotation",
   }, ctx)
   assert_eq(r1.is_error, nil)
-  assert_eq(#host._calls, 3)
-
-  -- Verify 3 distinct providers, audiences, and thinking levels.
+  assert_eq(#host._calls, 1)
   assert_eq(host._calls[1].model_spec, "mistral/mistral-large-latest")
   assert_eq(host._calls[1].audience, "research_sub")
   assert_eq(host._calls[1].thinking, "high")
   assert_eq(host._calls[1].resumed, false)
   assert_eq(host._calls[1].closed, true)
+  assert_contains(r1.llm_output, "Stage 1/3 Complete")
+  assert_contains(r1.llm_output, "Auto-Advance")
+  assert_contains(r1.llm_output, 'triad_step({ action = "implement" })')
+  assert_contains(r1.llm_output, 'grep "refresh_token" in src')
+  assert_contains(r1.llm_output, "read src/auth.rs (L1-120)")
+  assert_contains(r1.llm_output, "bash: git log -n 5 --oneline")
+  assert(host._files["/repo/.maki/triad/01-plan-r1.md"] ~= nil, "plan mirrored")
 
+  -- Stage 2: triad_step("implement") runs ONLY Model 2 (Implementer) and hands off to peer_review.
+  local r1b = host._tools.triad_step.handler({ action = "implement" }, ctx)
+  assert_eq(r1b.is_error, nil)
+  assert_eq(#host._calls, 2)
   assert_eq(host._calls[2].model_spec, "deepseek/deepseek-chat")
   assert_eq(host._calls[2].audience, "general_sub")
   assert_eq(host._calls[2].thinking, "low")
   assert_contains(host._calls[2].message, "PLAN_V1: Touch src/auth.rs", "Model 2 receives verbatim Model 1 plan")
+  assert_contains(r1b.llm_output, "Stage 2/3 Complete")
+  assert_contains(r1b.llm_output, 'triad_step({ action = "peer_review" })')
+  assert_contains(r1b.llm_output, "write src/pkce.rs")
+  assert_contains(r1b.llm_output, "bash: cargo test --lib")
 
+  -- Stage 3: triad_step("peer_review") runs ONLY Model 3 and opens Gate 1.
+  local r1c = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
+  assert_eq(r1c.is_error, nil)
+  assert_eq(#host._calls, 3)
   assert_eq(host._calls[3].model_spec, "google/gemini-2.5-flash")
   assert_eq(host._calls[3].audience, "research_sub")
   assert_eq(host._calls[3].thinking, "medium")
   assert_contains(host._calls[3].message, "fn rotate_token()", "Model 3 receives ground-truth git diff")
   assert_contains(host._calls[3].message, "pub fn verify_pkce()", "Model 3 receives newly created untracked file")
-
-  -- Gate 1 output has verbatim Model 3 review + ACP question directive.
-  assert_contains(r1.llm_output, "PEER_REVIEW_VERBATIM")
-  assert_contains(r1.llm_output, "call the native **`question`** tool")
-  -- Mirrored artifacts exist in workspace save_artifacts_dir.
-  assert(host._files["/repo/.maki/triad/01-plan-r1.md"] ~= nil, "plan mirrored")
+  assert_contains(r1c.llm_output, "PEER_REVIEW_VERBATIM")
+  assert_contains(r1c.llm_output, "bash: git diff --stat")
+  assert_contains(r1c.llm_output, "call the native **`question`** tool")
   assert(host._files["/repo/.maki/triad/03-peer-review-r1.md"] ~= nil, "peer review mirrored")
 
-  -- Step 4 & 5: User decides to send Model 3's review + their own note -> Model 2 refines -> Model 1 senior review.
+  -- Step 4: User sends Model 3's review + notes -> Model 2 refines (resumed) -> Auto-Advance to senior_review.
   local r2 = host._tools.triad_step.handler({
     action = "refine_and_senior_review",
     feedback_mode = "review_plus_user",
     user_feedback = "Keep the existing AuthError enum variants unchanged.",
   }, ctx)
   assert_eq(r2.is_error, nil)
-  assert_eq(#host._calls, 5)
-
-  -- Call 4: Model 2 RESUMED from checkpoint with verbatim Model 3 review + user note!
+  assert_eq(#host._calls, 4)
   assert_eq(host._calls[4].model_spec, "deepseek/deepseek-chat")
   assert_eq(host._calls[4].resumed, true, "Model 2 must resume its implementation checkpoint")
   assert_contains(host._calls[4].message, "PEER_REVIEW_VERBATIM", "verbatim peer review forwarded by Lua")
   assert_contains(host._calls[4].message, "Keep the existing AuthError enum variants unchanged.")
+  assert_contains(r2.llm_output, 'triad_step({ action = "senior_review" })')
+  assert_contains(r2.llm_output, "bash: cargo test auth::expiry")
+  assert_not_contains(r2.llm_output, "cargo test --lib", "resumed stage must not duplicate earlier stage commands")
 
-  -- Call 5: Model 1 RESUMED from its Stage 1 research checkpoint!
+  -- Step 5: Model 1 RESUMED from its Stage 1 research checkpoint for senior review -> Gate 2.
+  local r2b = host._tools.triad_step.handler({ action = "senior_review" }, ctx)
+  assert_eq(r2b.is_error, nil)
+  assert_eq(#host._calls, 5)
   assert_eq(host._calls[5].model_spec, "mistral/mistral-large-latest")
   assert_eq(host._calls[5].audience, "research_sub")
   assert_eq(host._calls[5].resumed, true, "Model 1 must resume its original research checkpoint")
   assert_contains(host._calls[5].message, "REFINED_IMPL")
-  assert_contains(r2.llm_output, "SENIOR_REVIEW_VERBATIM")
+  assert_contains(r2b.llm_output, "SENIOR_REVIEW_VERBATIM")
+  assert_contains(r2b.llm_output, "bash: cargo clippy --all-targets")
+  assert_not_contains(r2b.llm_output, "git log -n 5 --oneline", "resumed senior review must not duplicate Stage 1 trace")
 
   -- Step 6: User writes their own message to Model 2 based on Model 1's review.
   local r3 = host._tools.triad_step.handler({
@@ -821,6 +985,21 @@ case("full_6_step_multi_provider_happy_path_with_checkpoints_and_acp_elicitation
   assert_eq(host._calls[6].resumed, true, "Model 2 resumes checkpoint for final polish")
   assert_contains(host._calls[6].message, "Use subtle::ConstantTimeEq in src/pkce.rs:18.")
   assert_not_contains(host._calls[6].message, "SENIOR_REVIEW_VERBATIM", "user_only must NOT include senior review")
+
+  -- Activity artifact exposes full chronological command traces across all 6 stages.
+  local act = host._tools.triad_status.handler({ artifact = "activity" }, ctx)
+  assert_eq(act.is_error, nil)
+  assert_contains(act.llm_output, "Triad Command & Tool Activity Log")
+  assert_contains(act.llm_output, "bash: git log -n 5 --oneline")
+  assert_contains(act.llm_output, "bash: cargo test --lib")
+  assert_contains(act.llm_output, "bash: git diff --stat")
+  assert_contains(act.llm_output, "bash: cargo clippy --all-targets")
+
+  -- Default status includes Completed Stages timeline.
+  local st = host._tools.triad_status.handler({}, ctx)
+  assert_eq(st.is_error, nil)
+  assert_contains(st.llm_output, "## Completed Stages")
+  assert_contains(st.llm_output, 'artifact = "activity"')
 
   -- Finalize.
   local r4 = host._tools.triad_step.handler({ action = "complete" }, ctx)
@@ -843,14 +1022,22 @@ case("falls_back_to_chat_pause_when_acp_elicitation_unavailable_or_chat_mode", f
   })
   Triad.setup(nil, host)
 
-  local r1 = host._tools.triad_start.handler({ task = "Fix race condition" }, ctx)
+  local s1 = host._tools.triad_start.handler({ task = "Fix race condition" }, ctx)
+  assert_eq(s1.is_error, nil)
+  local s2 = host._tools.triad_step.handler({ action = "implement" }, ctx)
+  assert_eq(s2.is_error, nil)
+  local r1 = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
   assert_eq(r1.is_error, nil)
   assert_contains(r1.llm_output, "END YOUR TURN")
   assert_not_contains(r1.llm_output, "call the native **`question`** tool")
 
   -- Even if client HAS question tool, interaction = "chat" forces chat pause.
   host._set_has_question(true)
-  local r2 = host._tools.triad_start.handler({ task = "Fix race condition", interaction = "chat" }, ctx)
+  local t1 = host._tools.triad_start.handler({ task = "Fix race condition", interaction = "chat" }, ctx)
+  assert_eq(t1.is_error, nil)
+  local t2 = host._tools.triad_step.handler({ action = "implement" }, ctx)
+  assert_eq(t2.is_error, nil)
+  local r2 = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
   assert_eq(r2.is_error, nil)
   assert_contains(r2.llm_output, "END YOUR TURN")
 end)
@@ -881,16 +1068,22 @@ case("pause_after_plan_and_plan_revision_loop", function()
   assert_eq(host._calls[2].resumed, true)
   assert_contains(r2.llm_output, "REVISED PLAN")
 
-  -- Approve plan with extra note -> runs Model 2 + Model 3.
+  -- Approve plan with extra note -> runs Model 2 and hands off to peer_review.
   local r3 = host._tools.triad_step.handler({
     action = "approve_plan",
     user_feedback = "Add unit test for jitter.",
   }, ctx)
   assert_eq(r3.is_error, nil)
-  assert_eq(#host._calls, 4)
+  assert_eq(#host._calls, 3)
   assert_contains(host._calls[3].message, "REVISED PLAN")
   assert_contains(host._calls[3].message, "Add unit test for jitter.")
-  assert_contains(r3.llm_output, "PEER_REVIEW_VERBATIM")
+  assert_contains(r3.llm_output, 'triad_step({ action = "peer_review" })')
+
+  -- Run peer review -> opens Gate 1.
+  local r4 = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
+  assert_eq(r4.is_error, nil)
+  assert_eq(#host._calls, 4)
+  assert_contains(r4.llm_output, "PEER_REVIEW_VERBATIM")
 end)
 
 case("repeatable_peer_and_senior_loops_plus_skip_refinement", function()
@@ -903,21 +1096,27 @@ case("repeatable_peer_and_senior_loops_plus_skip_refinement", function()
   })
   Triad.setup(nil, host)
 
-  -- Start (Model 1 -> Model 2 -> Model 3 #1)
-  local r1 = host._tools.triad_start.handler({ task = "Refactor cache" }, ctx)
-  assert_eq(r1.is_error, nil)
+  -- Start (Stage 1 -> Stage 2 -> Stage 3 #1)
+  assert_eq(host._tools.triad_start.handler({ task = "Refactor cache" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "implement" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "peer_review" }, ctx).is_error, nil)
   assert_eq(#host._calls, 3)
 
-  -- Extra cheap loop: Model 2 refines -> Model 3 #2
-  local r2 = host._tools.triad_step.handler({
+  -- Extra cheap loop: Model 2 refines -> Auto-Advance -> Model 3 #2
+  local r2a = host._tools.triad_step.handler({
     action = "refine_and_peer_review",
     feedback_mode = "review_only",
   }, ctx)
-  assert_eq(r2.is_error, nil)
-  assert_eq(#host._calls, 5)
+  assert_eq(r2a.is_error, nil)
+  assert_eq(#host._calls, 4)
   assert_eq(host._calls[4].model_spec, "deepseek/deepseek-chat")
+  assert_contains(r2a.llm_output, 'triad_step({ action = "peer_review" })')
+
+  local r2b = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
+  assert_eq(r2b.is_error, nil)
+  assert_eq(#host._calls, 5)
   assert_eq(host._calls[5].model_spec, "google/gemini-2.5-flash")
-  assert_contains(r2.llm_output, "Peer Review Complete (Round 2)")
+  assert_contains(r2b.llm_output, "Peer Review Complete (Round 2)")
 
   -- Skip second refinement -> straight to Model 1 senior review #1
   local r3 = host._tools.triad_step.handler({ action = "senior_review" }, ctx)
@@ -926,16 +1125,21 @@ case("repeatable_peer_and_senior_loops_plus_skip_refinement", function()
   assert_eq(host._calls[6].model_spec, "mistral/mistral-large-latest")
   assert_eq(host._calls[6].resumed, true)
 
-  -- Repeatable senior loop: Model 2 refines -> Model 1 senior review #2
-  local r4 = host._tools.triad_step.handler({
+  -- Repeatable senior loop: Model 2 refines -> Auto-Advance -> Model 1 senior review #2
+  local r4a = host._tools.triad_step.handler({
     action = "refine_and_re_senior_review",
     feedback_mode = "review_only",
   }, ctx)
-  assert_eq(r4.is_error, nil)
-  assert_eq(#host._calls, 8)
+  assert_eq(r4a.is_error, nil)
+  assert_eq(#host._calls, 7)
   assert_eq(host._calls[7].model_spec, "deepseek/deepseek-chat")
+  assert_contains(r4a.llm_output, 'triad_step({ action = "senior_review" })')
+
+  local r4b = host._tools.triad_step.handler({ action = "senior_review" }, ctx)
+  assert_eq(r4b.is_error, nil)
+  assert_eq(#host._calls, 8)
   assert_eq(host._calls[8].model_spec, "mistral/mistral-large-latest")
-  assert_contains(r4.llm_output, "Senior Review Complete (Round 2)")
+  assert_contains(r4b.llm_output, "Senior Review Complete (Round 2)")
 
   -- Accept directly at Gate 2 without sending back to Model 2.
   local r5 = host._tools.triad_step.handler({ action = "complete" }, ctx)
@@ -954,16 +1158,30 @@ case("retry_recovers_from_failed_stage_without_re_running_completed_stages", fun
     on_prompt = function(call)
       if call.name:find("peer-reviewer", 1, true) and fail_peer_once then
         fail_peer_once = false
-        return nil, "HTTP 503 provider overloaded"
+        return {
+          tool_calls = {
+            { name = "read", input = { path = "src/metrics.rs" } },
+            { name = "bash", input = { command = "cargo check --tests" }, is_error = true },
+          },
+        }, "HTTP 503 provider overloaded"
       end
-      return { text = "OUTPUT:" .. call.name, stats = { turns = 1, tool_calls = 1 } }
+      return {
+        text = "OUTPUT:" .. call.name,
+        stats = { turns = 1, tool_calls = 1 },
+        tool_calls = { { name = "read", input = { path = "src/metrics.rs" } } },
+      }
     end,
   })
   Triad.setup(nil, host)
 
-  local r1 = host._tools.triad_start.handler({ task = "Add metrics" }, ctx)
+  assert_eq(host._tools.triad_start.handler({ task = "Add metrics" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "implement" }, ctx).is_error, nil)
+
+  local r1 = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
   assert_eq(r1.is_error, true)
   assert_contains(r1.llm_output, 'Stage "peer_review" failed')
+  assert_contains(r1.llm_output, "Commands / tools run before failure:")
+  assert_contains(r1.llm_output, "`[ERR]` `bash: cargo check --tests`")
   assert_eq(#host._calls, 3)
 
   -- Status reports failed stage and recovery instruction.
@@ -995,6 +1213,9 @@ case("per_run_and_per_step_model_overrides_work", function()
     implementer_model = "mistral/devstral-small",
   }, ctx)
   assert_eq(r1.is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "implement" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "peer_review" }, ctx).is_error, nil)
+
   assert_eq(host._calls[1].model_spec, "openai/gpt-5.4")
   assert_eq(host._calls[2].model_spec, "mistral/devstral-small")
   assert_eq(host._calls[3].model_spec, "google/gemini-2.5-flash")
@@ -1015,8 +1236,9 @@ case("graceful_fallback_when_checkpoint_file_missing_on_resume", function()
   })
   Triad.setup(nil, host)
 
-  local r1 = host._tools.triad_start.handler({ task = "Add retry jitter" }, ctx)
-  assert_eq(r1.is_error, nil)
+  assert_eq(host._tools.triad_start.handler({ task = "Add retry jitter" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "implement" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "peer_review" }, ctx).is_error, nil)
 
   -- Delete both checkpoint files to simulate external cleanup/corruption.
   host._files["/state/sessions/data/acp-sess-1/maki-triad/implementer.checkpoint.json"] = nil
@@ -1029,6 +1251,9 @@ case("graceful_fallback_when_checkpoint_file_missing_on_resume", function()
   assert_eq(r2.is_error, nil)
   assert_eq(host._calls[4].resumed, false)
   assert_contains(host._calls[4].message, "PLAN_V1", "fresh fallback includes architect outline")
+
+  local r3 = host._tools.triad_step.handler({ action = "senior_review" }, ctx)
+  assert_eq(r3.is_error, nil)
   assert_eq(host._calls[5].resumed, false)
   assert_contains(host._calls[5].message, "PLAN_V1", "fresh senior fallback includes architect outline")
 end)
@@ -1127,23 +1352,31 @@ case("duo_mode_auto_detects_from_two_models_and_resumes_research_checkpoint", fu
   })
   Triad.setup(nil, host)
 
-  -- Start with only 2 models configured (no architect_model).
-  local r1 = host._tools.triad_start.handler({ task = "Add CSV export for metrics" }, ctx)
-  assert_eq(r1.is_error, nil)
-  assert_eq(#host._calls, 3)
-
-  -- Call 1: Model 1 (Researcher + Implementer) does read-only research & saves checkpoint.
+  -- Stage 1: Model 1 (Researcher + Implementer) does read-only research & hands off to implement.
+  local r1a = host._tools.triad_start.handler({ task = "Add CSV export for metrics" }, ctx)
+  assert_eq(r1a.is_error, nil)
+  assert_eq(#host._calls, 1)
   assert_eq(host._calls[1].model_spec, "deepseek/deepseek-chat")
   assert_eq(host._calls[1].audience, "research_sub")
   assert_eq(host._calls[1].thinking, "medium")
   assert_eq(host._calls[1].resumed, false)
+  assert_contains(r1a.llm_output, 'triad_step({ action = "implement" })')
 
-  -- Call 2: SAME Model 1 resumes its Stage 1 research checkpoint with general_sub write tools!
+  -- Stage 2: SAME Model 1 resumes its Stage 1 research checkpoint with general_sub write tools!
+  local r1b = host._tools.triad_step.handler({ action = "implement" }, ctx)
+  assert_eq(r1b.is_error, nil)
+  assert_eq(#host._calls, 2)
   assert_eq(host._calls[2].model_spec, "deepseek/deepseek-chat")
   assert_eq(host._calls[2].audience, "general_sub")
   assert_eq(host._calls[2].resumed, true, "duo implementer must resume its own research checkpoint")
+  assert_contains(r1b.llm_output, 'triad_step({ action = "peer_review" })')
+  assert_contains(r1b.llm_output, "bash: cargo test --lib")
+  assert_not_contains(r1b.llm_output, "git log -n 5 --oneline", "duo resumed implementer must not duplicate research trace")
 
-  -- Call 3: Model 2 (Reviewer) independently reviews the workspace diff.
+  -- Stage 3: Model 2 (Reviewer) independently reviews the workspace diff -> Gate 1.
+  local r1 = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(#host._calls, 3)
   assert_eq(host._calls[3].model_spec, "mistral/mistral-large-latest")
   assert_eq(host._calls[3].audience, "research_sub")
   assert_eq(host._calls[3].thinking, "high")
@@ -1165,18 +1398,23 @@ case("duo_mode_auto_detects_from_two_models_and_resumes_research_checkpoint", fu
   assert_eq(bad2.is_error, true)
   assert_contains(bad2.llm_output, "refine_final")
 
-  -- Loop: Model 1 refines with Model 2's verbatim review -> Model 2 re-reviews.
-  local r2 = host._tools.triad_step.handler({
+  -- Loop: Model 1 refines with Model 2's verbatim review -> Auto-Advance -> Model 2 re-reviews.
+  local r2a = host._tools.triad_step.handler({
     action = "refine_and_peer_review",
     feedback_mode = "review_plus_user",
     user_feedback = "Also handle empty tables.",
   }, ctx)
-  assert_eq(r2.is_error, nil)
-  assert_eq(#host._calls, 5)
+  assert_eq(r2a.is_error, nil)
+  assert_eq(#host._calls, 4)
   assert_eq(host._calls[4].model_spec, "deepseek/deepseek-chat")
   assert_eq(host._calls[4].resumed, true)
   assert_contains(host._calls[4].message, "PEER_REVIEW_VERBATIM")
   assert_contains(host._calls[4].message, "Also handle empty tables.")
+  assert_contains(r2a.llm_output, 'triad_step({ action = "peer_review" })')
+
+  local r2b = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
+  assert_eq(r2b.is_error, nil)
+  assert_eq(#host._calls, 5)
   assert_eq(host._calls[5].model_spec, "mistral/mistral-large-latest")
 
   -- Final refinement -> complete.
@@ -1226,11 +1464,16 @@ case("duo_mode_works_with_architect_and_reviewer_alias_and_plan_pause", function
 
   local r3 = host._tools.triad_step.handler({ action = "approve_plan", user_feedback = "Keep config minimal." }, ctx)
   assert_eq(r3.is_error, nil)
-  assert_eq(#host._calls, 4)
+  assert_eq(#host._calls, 3)
   assert_eq(host._calls[3].model_spec, "mistral/mistral-large-latest")
   assert_eq(host._calls[3].audience, "general_sub")
   assert_eq(host._calls[3].resumed, true)
   assert_contains(host._calls[3].message, "Keep config minimal.")
+  assert_contains(r3.llm_output, 'triad_step({ action = "peer_review" })')
+
+  local r4 = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
+  assert_eq(r4.is_error, nil)
+  assert_eq(#host._calls, 4)
   assert_eq(host._calls[4].model_spec, "google/gemini-2.5-flash")
 end)
 
@@ -1245,23 +1488,25 @@ case("explicit_duo_mode_override_with_three_configured_defaults", function()
   Triad.setup(nil, host)
 
   -- Default 3 models in init.lua, but request mode = "duo" for this run.
-  local r1 = host._tools.triad_start.handler({
-    task = "Small CLI flag tweak",
-    mode = "duo",
-  }, ctx)
-  assert_eq(r1.is_error, nil)
+  assert_eq(host._tools.triad_start.handler({ task = "Small CLI flag tweak", mode = "duo" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "implement" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "peer_review" }, ctx).is_error, nil)
   assert_eq(#host._calls, 3)
   assert_eq(host._calls[1].model_spec, "deepseek/deepseek-chat")
   assert_eq(host._calls[2].model_spec, "deepseek/deepseek-chat")
   assert_eq(host._calls[3].model_spec, "google/gemini-2.5-flash")
 
   -- Explicitly passing architect_model on a duo run uses that override as the builder.
-  local r2 = host._tools.triad_start.handler({
-    task = "Another tweak",
-    mode = "duo",
-    architect_model = "openai/gpt-5.4",
-  }, ctx)
-  assert_eq(r2.is_error, nil)
+  assert_eq(
+    host._tools.triad_start.handler({
+      task = "Another tweak",
+      mode = "duo",
+      architect_model = "openai/gpt-5.4",
+    }, ctx).is_error,
+    nil
+  )
+  assert_eq(host._tools.triad_step.handler({ action = "implement" }, ctx).is_error, nil)
+  assert_eq(host._tools.triad_step.handler({ action = "peer_review" }, ctx).is_error, nil)
   assert_eq(host._calls[4].model_spec, "openai/gpt-5.4")
   assert_eq(host._calls[5].model_spec, "openai/gpt-5.4")
   assert_eq(host._calls[6].model_spec, "google/gemini-2.5-flash")
@@ -1282,6 +1527,100 @@ case("duo_mode_rejects_missing_reviewer_or_builder", function()
   local _, err2 = Config.resolve_run_config(base_only_rev, { mode = "duo" })
   assert(err2 ~= nil, "missing builder must fail in duo mode")
   assert_contains(err2, "implementer_model")
+end)
+
+case("trace_formats_all_builtin_and_mcp_tools_and_renders_markdown", function()
+  assert_eq(Trace.format_call("bash", { command = "cargo test\n--all" }), "bash: cargo test ; --all")
+  assert_eq(
+    Trace.format_call("bash", { command = "rg foo src/", workdir = "crates/core" }),
+    "bash (in crates/core): rg foo src/"
+  )
+  assert_eq(Trace.format_call("read", { path = "src/main.rs", offset = 10, limit = 50 }), "read src/main.rs (L10-59)")
+  assert_eq(Trace.format_call("read", { path = "src/main.rs", offset = 10 }), "read src/main.rs (from L10)")
+  assert_eq(
+    Trace.format_call("grep", { pattern = "fn main", path = "src", glob = "*.rs" }),
+    'grep "fn main" in src (*.rs)'
+  )
+  assert_eq(Trace.format_call("glob", { pattern = "**/*.lua", path = "lua" }), 'glob "**/*.lua" in lua')
+  assert_eq(Trace.format_call("list", { path = "src" }), "list src")
+  assert_eq(Trace.format_call("index", { path = "lua/maki_triad.lua" }), "index lua/maki_triad.lua")
+  assert_eq(Trace.format_call("write", { path = "new.rs" }), "write new.rs")
+  assert_eq(Trace.format_call("edit", { path = "old.rs" }), "edit old.rs")
+  assert_eq(Trace.format_call("multiedit", { path = "a.rs", edits = { {}, {} } }), "multiedit a.rs (2 edits)")
+  assert_eq(Trace.format_call("edit_lines", { path = "a.rs", start = 5, ["end"] = 12 }), "edit_lines a.rs (L5-12)")
+  assert_eq(Trace.format_call("insert_lines", { path = "a.rs", line = 20 }), "insert_lines a.rs (after L20)")
+  assert_eq(
+    Trace.format_call("batch", {
+      tool_calls = {
+        { tool = "read", parameters = { path = "a.rs" } },
+        { tool = "read", parameters = { path = "b.rs" } },
+        { tool = "read", parameters = { path = "c.rs" } },
+        { tool = "read", parameters = { path = "d.rs" } },
+        { tool = "read", parameters = { path = "e.rs" } },
+        { tool = "read", parameters = { path = "f.rs" } },
+      },
+    }),
+    "batch (6): read a.rs; read b.rs; read c.rs; read d.rs; read e.rs; +1 more"
+  )
+  assert_eq(Trace.format_call("webfetch", { url = "https://example.com/docs" }), "webfetch https://example.com/docs")
+  assert_eq(Trace.format_call("websearch", { query = "lua 5.4 manual" }), 'websearch "lua 5.4 manual"')
+  assert_eq(Trace.format_call("mcp_docs_search", { query = "bwrap", limit = 5 }), "mcp_docs_search(limit=5, query=bwrap)")
+
+  -- Empty rendering distinguishes 0 tool calls from missing trace details.
+  assert_eq(Trace.render_markdown({}, { expected_count = 0 }), "_No tool calls executed during this stage._")
+  assert_eq(Trace.render_markdown({}, { expected_count = 4 }), "_Tool call details unavailable for this stage._")
+
+  -- Markdown rendering sanitizes backticks, marks errors, and caps output.
+  local md = Trace.render_markdown({
+    { tool = "bash", summary = "bash: echo `hi`", is_error = false },
+    { tool = "bash", summary = "bash: cargo test", is_error = true },
+    { tool = "read", summary = "read a.rs", is_error = false },
+  }, { max_entries = 2 })
+  assert_contains(md, "1. `[ok]` `bash: echo 'hi'`")
+  assert_contains(md, "2. `[ERR]` `bash: cargo test`")
+  assert_contains(md, "and 1 more tool calls")
+end)
+
+case("trace_falls_back_to_on_event_records_retries_sets_tui_lines_and_card_headers", function()
+  local host, ctx = make_fake_host({
+    with_ui = true,
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+    on_prompt = function(call)
+      -- Simulate missing checkpoint tool_use blocks so on_event fallback is exercised!
+      return {
+        text = "PLAN_VIA_EVENTS",
+        stats = { turns = 2, tool_calls = 0, failed_tool_calls = 0 },
+        retries = 2,
+        skip_checkpoint_tool_blocks = true,
+        tool_calls = {
+          { id = "ev-1", name = "grep", input = { pattern = "x" } },
+          { id = "ev-2", name = "bash", input = { command = "false" }, is_error = true },
+        },
+      }
+    end,
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({ task = "Inspect event fallback" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_eq(host._calls[1].has_on_event, true)
+  assert_eq(host._calls[1].prompt_lines, 8, "TUI live_buf view should show 8 lines")
+  assert_contains(r1.llm_output, "2 tool calls | 1 failed | 2 retries")
+  assert_contains(r1.llm_output, "1. `[ok]` `grep`")
+  assert_contains(r1.llm_output, "2. `[ERR]` `bash`")
+
+  -- Verify crisp Zed/TUI card header formatters.
+  assert_eq(host._tools.triad_start.header({ task = "Add auth" }), "triad [research]: Add auth")
+  assert_eq(host._tools.triad_start.header({ task = "Add auth", mode = "duo" }), "duo [research]: Add auth")
+  assert_eq(host._tools.triad_step.header({ action = "implement" }), "triad [implement]")
+  assert_eq(host._tools.triad_step.header({ action = "peer_review" }), "triad [review]")
+  assert_eq(host._tools.triad_step.header({ action = "senior_review" }), "triad [senior review]")
+  assert_eq(host._tools.triad_step.header({ action = "refine_and_senior_review" }), "triad [refine -> senior review]")
+  assert_eq(host._tools.triad_status.header({ artifact = "activity" }), "triad status: activity")
 end)
 
 print(string.format("\nResults: %d passed, %d failed", passed, failed))

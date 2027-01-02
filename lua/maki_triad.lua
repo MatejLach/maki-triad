@@ -42,22 +42,32 @@ local function make_restore(default_lines)
   end
 end
 
+local STEP_HEADERS = {
+  implement = "triad [implement]",
+  approve_plan = "triad [implement]",
+  revise_plan = "triad [revise plan]",
+  peer_review = "triad [review]",
+  senior_review = "triad [senior review]",
+  refine_and_senior_review = "triad [refine -> senior review]",
+  refine_and_peer_review = "triad [refine -> review]",
+  refine_and_re_senior_review = "triad [refine -> senior review]",
+  refine_final = "triad [refine final]",
+  retry = "triad [retry]",
+  complete = "triad [complete]",
+  cancel = "triad [cancel]",
+}
+
 local function register_tools(host, get_cfg)
   host.api.register_tool({
     name = "triad_start",
-    description = [[Start a multi-provider 3-model (triad) or 2-model (duo) coding workflow for a feature or bug fix:
+    description = [[Start a multi-provider 3-model (triad) or 2-model (duo) coding workflow for a feature or bug fix.
 
-3-model Triad mode (default when all 3 models are configured):
-1. Model 1 (Architect, bigger) performs read-only research & writes an implementation outline (checkpoint saved).
-2. Model 2 (Implementer, smaller) implements the feature using Model 1's outline (checkpoint saved).
-3. Model 3 (Peer Reviewer, smaller) reviews the ground-truth workspace diff and returns an initial review.
-
-2-model Duo mode (automatic when only reviewer_model + one of implementer_model/architect_model is set, or explicit via mode = "duo"):
-1. Model 1 (Researcher + Implementer) performs read-only research & outlines, then resumes its checkpoint with write tools to implement.
-2. Model 2 (Reviewer) independently reviews the ground-truth workspace diff.
+Runs Stage 1 (Research & Implementation Plan) on Model 1 (read-only tools, checkpoint saved) and returns its full command/tool activity trace plus the plan:
+- When `pause_after_plan` is false (default), returns an Auto-Advance handoff instructing you to post a brief live status update in chat and immediately call `triad_step({ action = "implement" })` (which in turn hands off to `peer_review`), giving separate live progress cards per model in ACP/Zed.
+- When `pause_after_plan` is true, pauses for user approval before editing files.
 
 Every model can be on a different provider (`provider/model-id`). Configured defaults from `init.lua` are used automatically unless overridden here.
-After calling this tool, strictly follow the "Action Required From Orchestrator" instructions in its output (display the full review/plan verbatim and prompt the user via `question` or chat).]],
+Always follow the "Action Required From Orchestrator" directive in the output (auto-advance with a short progress update, or display the plan/review verbatim and prompt the user at a decision gate).]],
     kind = "execute",
     audiences = { "main" },
     timeout = false,
@@ -129,13 +139,13 @@ After calling this tool, strictly follow the "Action Required From Orchestrator"
     },
     header = function(input)
       local t = (input and input.task) or ""
-      if #t > 60 then
-        t = t:sub(1, 57) .. "..."
+      if #t > 56 then
+        t = t:sub(1, 53) .. "..."
       end
-      local prefix = (input and input.mode == "duo") and "triad (duo) start: " or "triad start: "
+      local prefix = (input and input.mode == "duo") and "duo [research]: " or "triad [research]: "
       return prefix .. t
     end,
-    restore = make_restore(6),
+    restore = make_restore(10),
     handler = function(input, ctx)
       return Engine.start(host, get_cfg(), input, ctx)
     end,
@@ -143,19 +153,22 @@ After calling this tool, strictly follow the "Action Required From Orchestrator"
 
   host.api.register_tool({
     name = "triad_step",
-    description = [[Advance an active Triad (3-model) or Duo (2-model) workflow after a user checkpoint decision, run a repeatable review/refinement loop, or retry a failed stage.
+    description = [[Advance an active Triad (3-model) or Duo (2-model) workflow by one model stage, run a repeatable review/refinement loop, or retry a failed stage.
+
+Each call runs at most ONE subagent stage so ACP/Zed shows a distinct progress card and full command/tool activity trace per model. Follow any "Auto-Advance" handoff directive immediately (post a brief live status update in chat and call the next `triad_step`), and pause at User Decision Gates.
 
 Verbatim reviews are persisted inside plugin state—never re-paste them into `user_feedback`. Only put the user's own notes or custom review in `user_feedback`.
 
 Actions:
-- `approve_plan`: Start initial implementation (+ automatic review if enabled) after a plan pause.
+- `implement`: Run Stage 2 initial implementation after Stage 1 research (auto-hands off to `peer_review` if `auto_initial_review` is enabled).
+- `approve_plan`: Same as `implement`, used after a `pause_after_plan` gate (accepts optional `user_feedback` notes).
 - `revise_plan`: Resume the researcher to revise the plan using `user_feedback`.
-- `refine_and_senior_review`: (3-model only) Resume Model 2 with peer review / user feedback, then resume Model 1 for Senior Review.
-- `refine_and_peer_review`: Resume the implementer with feedback, then run another review pass with the reviewer model.
-- `senior_review`: (3-model only) Skip refinement (or re-verify) and send current implementation directly to Model 1 for Senior Review.
-- `peer_review`: Run or re-run the reviewer model on the current workspace diff.
+- `peer_review`: Run or re-run the reviewer model (Model 3 in triad, Model 2 in duo) on the current workspace diff.
+- `senior_review`: (3-model only) Resume Model 1 from its research checkpoint for Senior Review of the current diff.
+- `refine_and_senior_review`: (3-model only) Resume Model 2 with peer review / user feedback, then auto-hand off to `senior_review`.
+- `refine_and_peer_review`: Resume the implementer with feedback, then auto-hand off to `peer_review`.
+- `refine_and_re_senior_review`: (3-model only) Resume Model 2 with senior review / user feedback, then auto-hand off to `senior_review`.
 - `refine_final`: Resume the implementer with the latest review / user message / both for fixes, then confirm completion.
-- `refine_and_re_senior_review`: (3-model only) Resume Model 2 with feedback, then resume Model 1 for another Senior Review pass.
 - `retry`: Resume from the last failed/cancelled stage without repeating completed stages.
 - `complete`: Accept the current implementation and finish the workflow.
 - `cancel`: Stop the workflow without further model calls.]],
@@ -170,6 +183,7 @@ Actions:
         action = {
           type = "string",
           enum = {
+            "implement",
             "approve_plan",
             "revise_plan",
             "refine_and_senior_review",
@@ -205,6 +219,9 @@ Actions:
     },
     examples = {
       {
+        action = "implement",
+      },
+      {
         action = "refine_and_senior_review",
         feedback_mode = "review_only",
       },
@@ -216,12 +233,20 @@ Actions:
     },
     header = function(input)
       local act = (input and input.action) or "step"
+      local base = STEP_HEADERS[act] or ("triad [" .. act .. "]")
+      local suffix = {}
       if input and input.feedback_mode then
-        return "triad " .. act .. " (" .. input.feedback_mode .. ")"
+        table.insert(suffix, input.feedback_mode)
       end
-      return "triad " .. act
+      if input and input.model then
+        table.insert(suffix, input.model)
+      end
+      if #suffix > 0 then
+        return base .. " (" .. table.concat(suffix, ", ") .. ")"
+      end
+      return base
     end,
-    restore = make_restore(6),
+    restore = make_restore(10),
     handler = function(input, ctx)
       return Engine.step(host, get_cfg(), input, ctx)
     end,
@@ -229,7 +254,7 @@ Actions:
 
   host.api.register_tool({
     name = "triad_status",
-    description = "Inspect the active Triad/Duo workflow mode, stage, models, checkpoint status, usage stats, and saved artifact paths, or retrieve a saved verbatim artifact (plan, implementation, peer_review, senior_review).",
+    description = "Inspect the active Triad/Duo workflow mode, stage, models, checkpoint status, stage history, usage stats, and saved artifact paths, or retrieve a saved verbatim artifact (plan, implementation, peer_review, senior_review, activity).",
     kind = "read",
     permission = "fs_read",
     audiences = { "main" },
@@ -239,8 +264,8 @@ Actions:
       properties = {
         artifact = {
           type = "string",
-          enum = { "plan", "implementation", "peer_review", "senior_review" },
-          description = "Optional artifact name to read verbatim instead of the summary status.",
+          enum = { "plan", "implementation", "peer_review", "senior_review", "activity" },
+          description = "Optional artifact name to read verbatim instead of the summary status (`activity` returns the full per-command trace across all stages).",
         },
       },
     },
@@ -250,7 +275,7 @@ Actions:
       end
       return "triad status"
     end,
-    restore = make_restore(4),
+    restore = make_restore(8),
     handler = function(input, ctx)
       return Engine.status(host, input, ctx)
     end,
@@ -260,7 +285,7 @@ Actions:
     host.api.register_prompt_hint({
       slot = "tool_usage",
       prompt = "system",
-      content = "- **maki-triad** (`triad_start`, `triad_step`, `triad_status`): When the user asks to run the 3-model Triad or 2-model Duo workflow (or uses `/user:triad` / `/project:triad`), delegate the entire research -> implement -> review cycle through `triad_start` and `triad_step` instead of editing files directly. Always show returned plans/reviews verbatim and follow the checkpoint interaction directive (`question` tool when instructed, or pausing in chat).",
+      content = "- **maki-triad** (`triad_start`, `triad_step`, `triad_status`): When the user asks to run the 3-model Triad or 2-model Duo workflow (or uses `/user:triad` / `/project:triad`), delegate the entire research -> implement -> review cycle through `triad_start` and `triad_step` instead of editing files directly. Each call runs one model stage and returns its full command/tool activity trace. On Auto-Advance handoffs, post a brief progress update in chat (stage, model, time, key commands/files) and immediately call the next `triad_step` without pausing. At User Decision Gates, show returned plans/reviews verbatim and follow the checkpoint interaction directive (`question` tool when instructed, or pausing in chat).",
     })
   end
 end

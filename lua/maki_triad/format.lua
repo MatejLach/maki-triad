@@ -1,5 +1,7 @@
--- Formats structured tool outputs and ACP elicitation / chat-pause directives
--- for the outer session agent.
+-- Formats structured tool outputs, command traces, stage handoffs, and
+-- ACP elicitation / chat-pause directives for the outer session agent.
+
+local Trace = require("maki_triad.trace")
 
 local M = {}
 
@@ -54,6 +56,47 @@ end
 
 local function is_duo(state)
   return state and state.mode == "duo"
+end
+
+local function format_step_stats_line(entry)
+  if not entry then
+    return nil
+  end
+  local parts = {
+    string.format("%d turn%s", entry.turns or 0, (entry.turns == 1) and "" or "s"),
+    string.format("%d tool call%s", entry.tool_calls or 0, (entry.tool_calls == 1) and "" or "s"),
+  }
+  if (entry.failed_tool_calls or 0) > 0 then
+    table.insert(parts, string.format("%d failed", entry.failed_tool_calls))
+  end
+  if (entry.retries or 0) > 0 then
+    table.insert(parts, string.format("%d retr%s", entry.retries, entry.retries == 1 and "y" or "ies"))
+  end
+  table.insert(
+    parts,
+    string.format("%s in / %s out", format_tokens(entry.input_tokens), format_tokens(entry.output_tokens))
+  )
+  table.insert(parts, format_duration(entry.duration_ms))
+  return table.concat(parts, " | ")
+end
+
+local function latest_history_entry(state)
+  if not state or type(state.history) ~= "table" or #state.history == 0 then
+    return nil
+  end
+  return state.history[#state.history]
+end
+
+local function format_latest_activity(state)
+  local entry = latest_history_entry(state)
+  if not entry then
+    return "_No stage activity recorded._"
+  end
+  local lines = {
+    string.format("- **Stats:** %s", format_step_stats_line(entry)),
+    Trace.render_markdown(entry.calls, { max_entries = 50, expected_count = entry.tool_calls }),
+  }
+  return table.concat(lines, "\n")
 end
 
 function M.format_usage_table(state)
@@ -111,6 +154,25 @@ local function format_changed_files_summary(changes)
   return table.concat(lines, "\n")
 end
 
+--- Render instructions telling the outer agent to post a brief progress update
+--- in chat and immediately call the next stage tool (no user pause).
+local function render_handoff_directive(opts)
+  -- opts: { stage_label, next_label, next_model, next_call }
+  local lines = {
+    "---",
+    "## Action Required From Orchestrator (Auto-Advance — Do NOT Pause)",
+    "1. Post a concise progress update to the user in chat summarizing what **"
+      .. opts.stage_label
+      .. "** just completed (model, elapsed time, number of commands/tools run, notable commands or files touched) and announcing that you are now starting **"
+      .. opts.next_label
+      .. "** on `"
+      .. tostring(opts.next_model)
+      .. "`.",
+    "2. **Immediately** call `" .. opts.next_call .. "` in the same turn. Do NOT wait for user input and do NOT edit repository files yourself.",
+  }
+  return table.concat(lines, "\n")
+end
+
 --- Render instructions telling the outer agent how to present a gate to the user
 --- (using ACP elicitation `question` when available, or normal chat pause otherwise).
 local function render_gate_directive(opts)
@@ -118,7 +180,7 @@ local function render_gate_directive(opts)
   local lines = {
     "---",
     "## Action Required From Orchestrator (Do NOT Skip)",
-    "1. First, present **" .. opts.present_label .. "** above to the user clearly and verbatim (do not omit blocking issues or file references) so they can read it before deciding.",
+    "1. First, present **" .. opts.present_label .. "** above to the user clearly and verbatim (do not omit blocking issues or file references), along with a brief note of the commands/tools executed, so they can read it before deciding.",
   }
 
   if opts.use_question then
@@ -166,6 +228,109 @@ local function render_gate_directive(opts)
   return table.concat(lines, "\n")
 end
 
+--- Stage 1 auto-handoff (when pause_after_plan is false): Research & Plan -> Implement.
+function M.plan_handoff(state)
+  local duo = is_duo(state)
+  local stage_label = duo and "Stage 1/3 (Research & Plan — Model 1)" or "Stage 1/3 (Research & Plan — Architect)"
+  local next_label = duo and "Stage 2/3 (Implementation — Model 1)" or "Stage 2/3 (Implementation — Model 2)"
+  local sections = {
+    string.format("# %s Stage 1/3 Complete — Research & Plan (Rev %d)", duo and "Triad (2-Model Duo)" or "Triad", state.plan_revision),
+    duo
+        and string.format("- **Researcher (Model 1):** `%s` (checkpoint saved)", state.models.implementer)
+      or string.format("- **Architect (Model 1):** `%s` (checkpoint saved)", state.models.architect),
+    string.format("- **Next Stage:** %s on `%s`", next_label, state.models.implementer),
+    state.artifacts.plan and ("- **Saved plan:** `" .. state.artifacts.plan .. "`") or nil,
+    "",
+    "## Stage 1 Command & Tool Activity",
+    format_latest_activity(state),
+    "",
+    "## Research & Implementation Outline (Model 1)",
+    state.plan or "",
+    "",
+    render_handoff_directive({
+      stage_label = stage_label,
+      next_label = next_label,
+      next_model = state.models.implementer,
+      next_call = 'triad_step({ action = "implement" })',
+    }),
+  }
+
+  local out = {}
+  for _, s in ipairs(sections) do
+    if s ~= nil then
+      table.insert(out, s)
+    end
+  end
+  return table.concat(out, "\n")
+end
+
+--- Stage 2 auto-handoff (when auto_initial_review is true): Implement -> Peer Review.
+function M.implement_handoff(state, changes)
+  local duo = is_duo(state)
+  local stage_label = duo and "Stage 2/3 (Implementation — Model 1)" or "Stage 2/3 (Implementation — Model 2)"
+  local next_label = duo and "Stage 3/3 (Review — Model 2)" or "Stage 3/3 (Peer Review — Model 3)"
+  local sections = {
+    string.format("# %s Stage 2/3 Complete — Implementation (Round %d)", duo and "Triad (2-Model Duo)" or "Triad", state.implementation_round),
+    duo
+        and string.format("- **Implementer (Model 1):** `%s` (checkpoint saved)", state.models.implementer)
+      or string.format("- **Implementer (Model 2):** `%s` (checkpoint saved)", state.models.implementer),
+    string.format("- **Next Stage:** %s on `%s`", next_label, state.models.reviewer),
+    "",
+    "## Workspace Changes",
+    format_changed_files_summary(changes),
+    "",
+    "## Stage 2 Command & Tool Activity",
+    format_latest_activity(state),
+    "",
+    "## Implementer Summary",
+    state.latest_implementation or "_No summary recorded._",
+    "",
+    render_handoff_directive({
+      stage_label = stage_label,
+      next_label = next_label,
+      next_model = state.models.reviewer,
+      next_call = 'triad_step({ action = "peer_review" })',
+    }),
+  }
+  return table.concat(sections, "\n")
+end
+
+--- Refinement auto-handoff: Implementer Refinement -> Senior Review or Peer Review.
+function M.refine_handoff(state, changes, next_action)
+  local duo = is_duo(state)
+  local is_senior = next_action == "senior_review"
+  local impl_label = duo and "Model 1 (Implementer)" or "Model 2 (Implementer)"
+  local next_label = is_senior and "Senior Review (Model 1)"
+    or (duo and "Re-Review (Model 2)" or "Peer Re-Review (Model 3)")
+  local next_model = is_senior and state.models.architect or state.models.reviewer
+  local sections = {
+    string.format(
+      "# %s Refinement Complete (Implementation Round %d)",
+      duo and "Triad (2-Model Duo)" or "Triad",
+      state.implementation_round
+    ),
+    string.format("- **%s:** `%s` (checkpoint updated)", impl_label, state.models.implementer),
+    string.format("- **Next Stage:** %s on `%s`", next_label, next_model),
+    "",
+    "## Workspace Changes",
+    format_changed_files_summary(changes),
+    "",
+    "## Refinement Command & Tool Activity",
+    format_latest_activity(state),
+    "",
+    "## Refinement Summary",
+    state.latest_implementation or "_No summary recorded._",
+    "",
+    render_handoff_directive({
+      stage_label = "Refinement (" .. impl_label .. ")",
+      next_label = next_label,
+      next_model = next_model,
+      next_call = string.format('triad_step({ action = %q })', next_action),
+    }),
+  }
+  return table.concat(sections, "\n")
+end
+
 --- Gate 0 (optional): Pause right after Stage 1 Research & Plan.
 function M.plan_gate(state, use_question)
   local duo = is_duo(state)
@@ -178,6 +343,9 @@ function M.plan_gate(state, use_question)
         and string.format("- **Next:** Model 1 implements → Reviewer (Model 2) `%s`", state.models.reviewer)
       or string.format("- **Next:** Implementer `%s` → Peer Reviewer `%s`", state.models.implementer, state.models.reviewer),
     state.artifacts.plan and ("- **Saved plan:** `" .. state.artifacts.plan .. "`") or nil,
+    "",
+    "## Stage 1 Command & Tool Activity",
+    format_latest_activity(state),
     "",
     "## Research & Implementation Outline (Model 1)",
     state.plan or "",
@@ -295,6 +463,9 @@ function M.peer_review_gate(state, changes, use_question)
       "## Workspace Changes",
       format_changed_files_summary(changes),
       "",
+      has_review and "## Reviewer Command & Tool Activity" or "## Implementer Command & Tool Activity",
+      format_latest_activity(state),
+      "",
       "## Implementer Summary (Model 1)",
       state.latest_implementation or "_No summary recorded._",
       "",
@@ -326,6 +497,7 @@ function M.peer_review_gate(state, changes, use_question)
     return table.concat(out, "\n")
   end
 
+  local has_peer = (state.peer_review_round or 0) > 0
   local sections = {
     string.format(
       "# Triad Checkpoint 1 — Peer Review Complete (Round %d)",
@@ -337,6 +509,9 @@ function M.peer_review_gate(state, changes, use_question)
     "",
     "## Workspace Changes",
     format_changed_files_summary(changes),
+    "",
+    has_peer and "## Stage 3 Command & Tool Activity" or "## Stage 2 Command & Tool Activity",
+    format_latest_activity(state),
     "",
     "## Implementer Summary (Model 2)",
     state.latest_implementation or "_No summary recorded._",
@@ -405,6 +580,9 @@ function M.senior_review_gate(state, changes, use_question)
     "",
     "## Workspace Changes",
     format_changed_files_summary(changes),
+    "",
+    "## Senior Review Command & Tool Activity",
+    format_latest_activity(state),
     "",
     "## Senior Review (Model 1 — Verbatim)",
     state.latest_senior_review or "_No senior review recorded._",
@@ -516,6 +694,9 @@ function M.final_confirm(state, changes, use_question)
     "## Workspace Changes",
     format_changed_files_summary(changes),
     "",
+    "## Final Refinement Command & Tool Activity",
+    format_latest_activity(state),
+    "",
     string.format("## Final Implementer Summary (%s)", impl_label),
     state.latest_implementation or "_No summary recorded._",
     "",
@@ -554,6 +735,30 @@ function M.completed(state, changes)
     "Present a brief closing summary of the completed work and final diff to the user.",
   }
   return table.concat(sections, "\n")
+end
+
+--- Full chronological command & tool activity log across every completed stage.
+function M.activity_log(state)
+  local lines = {
+    "# Triad Command & Tool Activity Log",
+    string.format("- **Run ID:** `%s`", state.run_id or "unknown"),
+    string.format("- **Stage:** `%s`", state.stage or "unknown"),
+    "",
+  }
+  if type(state.history) ~= "table" or #state.history == 0 then
+    table.insert(lines, "_No stages have completed yet._")
+    return table.concat(lines, "\n")
+  end
+  for i, entry in ipairs(state.history) do
+    table.insert(
+      lines,
+      string.format("## %d. `%s` (%s — `%s`)", i, tostring(entry.step), tostring(entry.role), tostring(entry.model))
+    )
+    table.insert(lines, "- **Stats:** " .. format_step_stats_line(entry))
+    table.insert(lines, Trace.render_markdown(entry.calls, { max_entries = 200, expected_count = entry.tool_calls }))
+    table.insert(lines, "")
+  end
+  return table.concat(lines, "\n")
 end
 
 --- Workflow status summary.
@@ -608,6 +813,23 @@ function M.status(state)
   if state.last_error then
     table.insert(lines, string.format("- **Last Failed Step:** `%s` — %s", tostring(state.failed_step), state.last_error))
     table.insert(lines, '- **Recovery:** Call `triad_step({ action = "retry" })` to resume from the failed stage without redoing earlier stages.')
+  end
+
+  if type(state.history) == "table" and #state.history > 0 then
+    table.insert(lines, "\n## Completed Stages")
+    for i, entry in ipairs(state.history) do
+      table.insert(
+        lines,
+        string.format(
+          "%d. `%s` (`%s`) — %s",
+          i,
+          tostring(entry.step),
+          tostring(entry.model),
+          format_step_stats_line(entry)
+        )
+      )
+    end
+    table.insert(lines, '- Run `triad_status({ artifact = "activity" })` for the full per-command trace.')
   end
 
   if state.artifacts and next(state.artifacts) ~= nil then

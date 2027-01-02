@@ -1,6 +1,8 @@
 -- Multi-provider subagent execution with upfront model validation, checkpoint
 -- persistence (`Session:save_to` + `maki.agent.load_checkpoint`), and safe cleanup.
 
+local Trace = require("maki_triad.trace")
+
 local M = {}
 
 local MAX_EMPTY_NUDGES = 2
@@ -80,7 +82,8 @@ end
 --   extra_system    string?
 --   message         string   Prompt when starting fresh (or resuming if message_resumed omitted)
 --   message_resumed string?  Optional alternate prompt used when checkpoint successfully loaded
---   checkpoint_path string?  Path to load/save conversation checkpoint
+--   checkpoint_path string?  Path to load/save reusable conversation checkpoint
+--   transcript_path string?  Optional fallback path for saving a fresh run's transcript (used for command tracing)
 --   load_checkpoint boolean? Try to resume checkpoint_path
 --   save_checkpoint boolean? Persist transcript to checkpoint_path via Session:save_to
 function M.run_subagent(host, ctx, opts)
@@ -114,6 +117,17 @@ function M.run_subagent(host, ctx, opts)
     resumed = checkpoint ~= nil
   end
 
+  local active_transcript_path = (opts.save_checkpoint and opts.checkpoint_path) or opts.transcript_path
+  local start_msg_index = 0
+  if active_transcript_path then
+    if resumed and active_transcript_path == opts.checkpoint_path then
+      start_msg_index = Trace.count_messages(host, active_transcript_path)
+    elseif host.fs and host.fs.rm then
+      -- Clear any stale transcript from an earlier non-resumed run so trace starts cleanly at 0.
+      pcall(host.fs.rm, active_transcript_path, { force = true })
+    end
+  end
+
   local session_opts = {
     model_spec = opts.model_spec,
     system = system,
@@ -137,25 +151,27 @@ function M.run_subagent(host, ctx, opts)
   end
 
   local checkpoint_saved = false
-  if opts.save_checkpoint and opts.checkpoint_path then
-    local _, save_err = sess:save_to(opts.checkpoint_path)
+  if active_transcript_path and sess.save_to then
+    local _, save_err = sess:save_to(active_transcript_path)
     if save_err then
       if host.log and host.log.warn then
-        host.log.warn("maki-triad: could not attach checkpoint file " .. opts.checkpoint_path .. ": " .. tostring(save_err))
+        host.log.warn("maki-triad: could not attach transcript file " .. active_transcript_path .. ": " .. tostring(save_err))
       end
-    else
+    elseif opts.save_checkpoint and opts.checkpoint_path then
       checkpoint_saved = true
     end
   end
 
-  local card = nil
-  local prompt_opts = nil
+  local collector = Trace.new_collector()
+  local prompt_opts = {
+    on_event = collector.on_event,
+  }
   if host.ui and host.ui.buf and ctx and ctx.live_buf then
     local buf_ok, buf_val = pcall(host.ui.buf, { scratch = true })
     if buf_ok and buf_val then
-      card = buf_val
-      pcall(ctx.live_buf, ctx, card)
-      prompt_opts = { view = card, lines = 4 }
+      pcall(ctx.live_buf, ctx, buf_val)
+      prompt_opts.view = buf_val
+      prompt_opts.lines = 8
     end
   end
 
@@ -175,6 +191,10 @@ function M.run_subagent(host, ctx, opts)
   if not ok then
     local err_msg = tostring(result)
     sess:close({ llm_output = err_msg, is_error = true })
+    local trace = Trace.collect(host, active_transcript_path, start_msg_index, collector)
+    if #trace.calls > 0 then
+      err_msg = err_msg .. "\n\nCommands / tools run before failure:\n" .. Trace.render_markdown(trace.calls, { max_entries = 20 })
+    end
     return nil, string.format("%s (%s) raised error: %s", opts.role, opts.model_spec, err_msg)
   end
 
@@ -184,6 +204,10 @@ function M.run_subagent(host, ctx, opts)
       or ""
     local err_msg = string.format("%s (%s) failed: %s%s", opts.role, opts.model_spec, tostring(prompt_err), partial)
     sess:close({ llm_output = err_msg, is_error = true, reason = tostring(prompt_err) })
+    local trace = Trace.collect(host, active_transcript_path, start_msg_index, collector)
+    if #trace.calls > 0 then
+      err_msg = err_msg .. "\n\nCommands / tools run before failure:\n" .. Trace.render_markdown(trace.calls, { max_entries = 20 })
+    end
     return nil, err_msg
   end
 
@@ -191,20 +215,40 @@ function M.run_subagent(host, ctx, opts)
   if text:match("^%s*$") then
     local err_msg = string.format("%s (%s) finished with an empty response", opts.role, opts.model_spec)
     sess:close({ llm_output = err_msg, is_error = true })
+    local trace = Trace.collect(host, active_transcript_path, start_msg_index, collector)
+    if #trace.calls > 0 then
+      err_msg = err_msg .. "\n\nCommands / tools run before failure:\n" .. Trace.render_markdown(trace.calls, { max_entries = 20 })
+    end
     return nil, err_msg
   end
 
   sess:close({ llm_output = text, is_error = false })
 
+  local trace = Trace.collect(host, active_transcript_path, start_msg_index, collector)
   local stats = (result and result.stats) or {}
+  local tool_calls = stats.tool_calls
+  if (not tool_calls or tool_calls == 0) and #trace.calls > 0 then
+    tool_calls = #trace.calls
+  end
+  local failed_calls = stats.failed_tool_calls or 0
+  if failed_calls == 0 and #trace.calls > 0 then
+    for _, c in ipairs(trace.calls) do
+      if c.is_error then
+        failed_calls = failed_calls + 1
+      end
+    end
+  end
+
   return {
     text = text,
     resumed = resumed,
     checkpoint_saved = checkpoint_saved and (opts.checkpoint_path and host.fs.metadata(opts.checkpoint_path) ~= nil),
+    trace = trace,
     metrics = {
       turns = stats.turns or 0,
-      tool_calls = stats.tool_calls or 0,
-      failed_tool_calls = stats.failed_tool_calls or 0,
+      tool_calls = tool_calls or 0,
+      failed_tool_calls = failed_calls,
+      retries = trace.retries or 0,
       input_tokens = (result and result.input_tokens) or 0,
       output_tokens = (result and result.output_tokens) or 0,
       cache_read_input_tokens = (result and result.cache_read_input_tokens) or 0,
