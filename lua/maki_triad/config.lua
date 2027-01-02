@@ -76,6 +76,10 @@ M.OPTION_SPECS = {
     type = "string",
     desc = "Optional workspace-relative directory (e.g. .maki/triad) to mirror Markdown plan and review artifacts.",
   },
+  forward_session_images = {
+    default = true,
+    desc = "Automatically extract images pasted in the outer chat session so vision-capable subagents can inspect them via view_image.",
+  },
 }
 
 M.DEFAULTS = {
@@ -94,6 +98,7 @@ M.DEFAULTS = {
   include_mcp_reviewer = false,
   max_diff_bytes = 65536,
   save_artifacts_dir = nil,
+  forward_session_images = true,
 }
 
 local function non_empty_string(v)
@@ -206,6 +211,7 @@ function M.normalize(raw)
   cfg.include_mcp_architect = cfg.include_mcp_architect == true
   cfg.include_mcp_implementer = cfg.include_mcp_implementer == true
   cfg.include_mcp_reviewer = cfg.include_mcp_reviewer == true
+  cfg.forward_session_images = cfg.forward_session_images ~= false
 
   local max_diff = tonumber(cfg.max_diff_bytes) or M.DEFAULTS.max_diff_bytes
   if max_diff < 4096 then
@@ -254,6 +260,9 @@ function M.resolve_run_config(base_cfg, input)
   end
   if input.auto_initial_review ~= nil then
     merged.auto_initial_review = input.auto_initial_review == true
+  end
+  if input.include_session_images ~= nil then
+    merged.forward_session_images = input.include_session_images == true
   end
   if non_empty_string(input.interaction) then
     merged.interaction = non_empty_string(input.interaction)

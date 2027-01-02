@@ -22,6 +22,7 @@ local STATE_FILE = "state.json"
 local ARCHITECT_CHECKPOINT = "architect.checkpoint.json"
 local IMPLEMENTER_CHECKPOINT = "implementer.checkpoint.json"
 local REVIEWER_TRANSCRIPT = "reviewer.transcript.json"
+local ATTACHMENTS_DIR = "attachments"
 
 local function sanitize_segment(s)
   return tostring(s or "default"):gsub("[^%w_%-]", "_")
@@ -63,6 +64,7 @@ function M.paths(host, dir)
     architect_checkpoint = host.fs.joinpath(dir, ARCHITECT_CHECKPOINT),
     implementer_checkpoint = host.fs.joinpath(dir, IMPLEMENTER_CHECKPOINT),
     reviewer_transcript = host.fs.joinpath(dir, REVIEWER_TRANSCRIPT),
+    attachments_dir = host.fs.joinpath(dir, ATTACHMENTS_DIR),
   }
 end
 
@@ -95,8 +97,13 @@ function M.new_run(opts)
       include_mcp_reviewer = opts.options.include_mcp_reviewer,
       max_diff_bytes = opts.options.max_diff_bytes,
       save_artifacts_dir = opts.options.save_artifacts_dir,
+      forward_session_images = opts.options.forward_session_images ~= false,
     },
     baseline = opts.baseline,
+    images = {},
+    next_image_seq = 1,
+    last_synced_msg_index = 0,
+    role_seen_images = { architect = 0, implementer = 0, reviewer = 0 },
     plan = nil,
     plan_revision = 0,
     implementation_round = 0,
@@ -136,6 +143,7 @@ function M.record_step(state, role, step_name, model_spec, metrics, trace)
     step = step_name,
     role = role,
     model = model_spec,
+    supports_vision = metrics.supports_vision,
     timestamp = os.time(),
     turns = metrics.turns or 0,
     tool_calls = metrics.tool_calls or 0,
@@ -150,12 +158,18 @@ function M.record_step(state, role, step_name, model_spec, metrics, trace)
   return entry
 end
 
---- Remove old checkpoint and transcript files before starting a brand-new workflow run in the same session.
+--- Remove old checkpoint, transcript, and extracted attachment files before starting a brand-new workflow run in the same session.
 function M.clear_checkpoints(host, paths)
   for _, p in ipairs({ paths.architect_checkpoint, paths.implementer_checkpoint, paths.reviewer_transcript }) do
     local _, rm_err = host.fs.rm(p, { force = true })
     if rm_err and host.log and host.log.warn then
       host.log.warn("maki-triad: could not remove old checkpoint " .. p .. ": " .. tostring(rm_err))
+    end
+  end
+  if paths.attachments_dir then
+    local _, rm_err = host.fs.rm(paths.attachments_dir, { recursive = true, force = true })
+    if rm_err and host.log and host.log.warn then
+      host.log.warn("maki-triad: could not remove old attachments dir " .. paths.attachments_dir .. ": " .. tostring(rm_err))
     end
   end
 end

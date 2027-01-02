@@ -93,7 +93,7 @@ local function format_workspace_changes(changes)
 end
 
 --- Stage 1: Deep research and implementation outline.
-function M.research_plan(task, extra_context, is_duo)
+function M.research_plan(task, extra_context, is_duo, images_section)
   local intro = is_duo
       and "Perform in-depth codebase research for the following task and produce a concrete implementation outline to guide your upcoming implementation and later independent code review."
     or "Perform in-depth codebase research for the following task and produce a concrete implementation outline for a smaller implementation model."
@@ -108,6 +108,11 @@ function M.research_plan(task, extra_context, is_duo)
     table.insert(sections, "")
     table.insert(sections, "## Additional User Context")
     table.insert(sections, extra_context)
+  end
+
+  if images_section and images_section ~= "" then
+    table.insert(sections, "")
+    table.insert(sections, images_section)
   end
 
   table.insert(sections, [[
@@ -131,7 +136,7 @@ Use your read-only tools thoroughly before writing the outline. Do not guess fil
 end
 
 --- Optional Stage 1b: Revise the implementation plan based on user feedback.
-function M.revise_plan(task, previous_plan, user_feedback, resumed, is_duo)
+function M.revise_plan(task, previous_plan, user_feedback, resumed, is_duo, images_section)
   local sections = {}
   if resumed then
     table.insert(sections, "The user reviewed your implementation plan and requested revisions.")
@@ -142,6 +147,9 @@ function M.revise_plan(task, previous_plan, user_feedback, resumed, is_duo)
   end
 
   table.insert(sections, "\n## User Feedback on Plan\n" .. user_feedback)
+  if images_section and images_section ~= "" then
+    table.insert(sections, "\n" .. images_section)
+  end
   local closing = is_duo
       and "\nInspect any additional files if needed, then return the **complete updated Markdown research & implementation outline** ready to guide the implementation phase."
     or "\nInspect any additional files if needed, then return the **complete updated Markdown research & implementation outline** ready to hand directly to the implementation model."
@@ -150,7 +158,7 @@ function M.revise_plan(task, previous_plan, user_feedback, resumed, is_duo)
 end
 
 --- Stage 2: Initial implementation seeded with (or resumed from) Stage 1's research/outline.
-function M.implement_initial(task, plan, user_notes, resumed)
+function M.implement_initial(task, plan, user_notes, resumed, images_section)
   local sections
   if resumed then
     sections = {
@@ -174,6 +182,11 @@ function M.implement_initial(task, plan, user_notes, resumed)
     table.insert(sections, user_notes)
   end
 
+  if images_section and images_section ~= "" then
+    table.insert(sections, "")
+    table.insert(sections, images_section)
+  end
+
   table.insert(sections, [[
 
 ## Execution Guidelines
@@ -190,7 +203,7 @@ function M.implement_initial(task, plan, user_notes, resumed)
 end
 
 --- Stage 3 (and repeatable review loops): Reviewer pass on ground-truth workspace diff.
-function M.peer_review(task, plan, impl_summary, changes, round_num, is_duo)
+function M.peer_review(task, plan, impl_summary, changes, round_num, is_duo, images_section)
   local heading = is_duo
       and string.format("Perform Independent Code Review Round #%d of the implementation below.", round_num or 1)
     or string.format("Perform Peer Review Round #%d of the implementation below.", round_num or 1)
@@ -203,12 +216,17 @@ function M.peer_review(task, plan, impl_summary, changes, round_num, is_duo)
     "",
     plan_heading,
     plan or "(none)",
-    "",
-    "## Implementer's Summary",
-    impl_summary or "(none)",
-    "",
-    format_workspace_changes(changes),
-    [[
+  }
+  if images_section and images_section ~= "" then
+    table.insert(sections, "")
+    table.insert(sections, images_section)
+  end
+  table.insert(sections, "")
+  table.insert(sections, "## Implementer's Summary")
+  table.insert(sections, impl_summary or "(none)")
+  table.insert(sections, "")
+  table.insert(sections, format_workspace_changes(changes))
+  table.insert(sections, [[
 
 ## Review Instructions
 Inspect the diff above and use your read-only tools (`read`, `grep`, `index`, `glob`) to verify surrounding code, call sites, types, and tests.
@@ -219,14 +237,13 @@ Provide a clear, actionable Markdown review with:
 3. **Non-Blocking Improvements** (clarity, maintainability, error messages, minor refactors) — concise and actionable. Write "None" if none.
 4. **Tests & Verification Gaps** — missing test cases or unverified behavior.
 
-Focus on real defects and plan alignment. Do not invent fluff if the implementation is solid.]],
-  }
+Focus on real defects and plan alignment. Do not invent fluff if the implementation is solid.]])
   return table.concat(sections, "\n")
 end
 
 --- Stage 4 & Stage 6: Model 2 refines its implementation from peer/senior review and/or user feedback.
 function M.refine_implementation(opts)
-  -- opts: { task, plan, reviewer_label, review_text, feedback_mode, user_feedback, resumed, changes }
+  -- opts: { task, plan, reviewer_label, review_text, feedback_mode, user_feedback, resumed, changes, images_section }
   local sections = {}
 
   if opts.resumed then
@@ -264,6 +281,10 @@ function M.refine_implementation(opts)
     table.insert(sections, "\n## User Review & Instructions\n" .. (opts.user_feedback or ""))
   end
 
+  if opts.images_section and opts.images_section ~= "" then
+    table.insert(sections, "\n" .. opts.images_section)
+  end
+
   table.insert(sections, [[
 
 ## Refinement Guidelines
@@ -280,7 +301,7 @@ end
 
 --- Stage 5 (and repeatable senior loops): Model 1 senior architectural & correctness review.
 function M.senior_review(opts)
-  -- opts: { task, plan, impl_summary, peer_review, changes, round_num, resumed }
+  -- opts: { task, plan, impl_summary, peer_review, changes, round_num, resumed, images_section }
   local sections = {}
 
   if opts.resumed then
@@ -301,6 +322,10 @@ function M.senior_review(opts)
     )
     table.insert(sections, "\n## Original Task\n" .. (opts.task or ""))
     table.insert(sections, "\n## Architect Outline\n" .. (opts.plan or "(none)"))
+  end
+
+  if opts.images_section and opts.images_section ~= "" then
+    table.insert(sections, "\n" .. opts.images_section)
   end
 
   if opts.peer_review and opts.peer_review ~= "" then

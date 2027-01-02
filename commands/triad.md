@@ -8,7 +8,7 @@ Load the `maki-triad` skill (if available) and run the `maki-triad` workflow (3-
 $ARGUMENTS
 
 Instructions:
-1. Do NOT research or edit repository files yourself—call `triad_start` with the task above (plus any explicit overrides the user mentioned, such as `mode` (`"triad"` or `"duo"`), `architect_model`, `implementer_model`, `reviewer_model`, or `pause_after_plan`).
+1. Do NOT research or edit repository files yourself—call `triad_start` with the task above (plus any explicit overrides the user mentioned, such as `mode` (`"triad"` or `"duo"`), `architect_model`, `implementer_model`, `reviewer_model`, `pause_after_plan`, or explicit `images`). If the user pasted screenshot(s) in chat, `triad_start` / `triad_step` automatically forward them to vision-capable subagents via `view_image`; still include a concise text description of visual symptoms in `task` for any text-only subagent model.
 2. Follow every "Action Required From Orchestrator" directive returned by `triad_start` and `triad_step` strictly:
    - **Auto-Advance handoffs (between model stages):** Post a concise progress update in chat summarizing what the stage just finished (model, duration, tool calls / notable commands, files touched) and immediately invoke the specified next `triad_step` without pausing for user input.
    - **User Decision Gates:** Display every returned plan or review **verbatim** (along with a brief summary of commands/tools run) so the user can read it cleanly before deciding.

@@ -5,6 +5,7 @@ package.path = "./lua/?.lua;./lua/?/init.lua;" .. package.path
 
 local Config = require("maki_triad.config")
 local Git = require("maki_triad.git")
+local Images = require("maki_triad.images")
 local Trace = require("maki_triad.trace")
 local Triad = require("maki_triad")
 
@@ -429,11 +430,47 @@ local function make_fake_host(opts)
     end,
   }
 
+  local outer_messages = opts.session_messages or {}
+  local vision_specs = opts.vision_specs or {}
+
+  host.base64 = {
+    decode = function(s)
+      local b = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+      s = s:gsub("[^" .. b .. "=]", "")
+      return (
+        s:gsub(".", function(x)
+          if x == "=" then
+            return ""
+          end
+          local r, f = "", (b:find(x, 1, true) - 1)
+          for i = 6, 1, -1 do
+            r = r .. (f % 2 ^ i - f % 2 ^ (i - 1) > 0 and "1" or "0")
+          end
+          return r
+        end):gsub("%d%d%d?%d?%d?%d?%d?%d?", function(x)
+          if #x ~= 8 then
+            return ""
+          end
+          local c = 0
+          for i = 1, 8 do
+            c = c + (x:sub(i, i) == "1" and 2 ^ (8 - i) or 0)
+          end
+          return string.char(c)
+        end)
+      ),
+        nil
+    end,
+  }
+
   host.session = {
     data_dir = function(o)
       return "/state/sessions/data/" .. tostring(o and o.session or "s1") .. "/maki-triad", nil
     end,
+    messages = function(_o)
+      return outer_messages, nil
+    end,
   }
+  host._outer_messages = outer_messages
 
   host.fs = {
     joinpath = function(...)
@@ -447,6 +484,12 @@ local function make_fake_host(opts)
         table.insert(cleaned, p)
       end
       return table.concat(cleaned, "/")
+    end,
+    abspath = function(p)
+      if p:match("^/") then
+        return p
+      end
+      return "/repo/" .. p:gsub("^%./", "")
     end,
     mkdir = function(_path, _o)
       return true, nil
@@ -465,14 +508,28 @@ local function make_fake_host(opts)
       end
       return files[path], nil
     end,
+    read_bytes = function(path)
+      if files[path] == nil then
+        return nil, "ENOENT: " .. path
+      end
+      return files[path], nil
+    end,
     metadata = function(path)
       if files[path] == nil then
         return nil
       end
       return { size = #files[path], mtime = os.time() }
     end,
-    rm = function(path, _o)
+    rm = function(path, rm_opts)
       files[path] = nil
+      if rm_opts and rm_opts.recursive then
+        local prefix = path:gsub("/+$", "") .. "/"
+        for k in pairs(files) do
+          if k:sub(1, #prefix) == prefix then
+            files[k] = nil
+          end
+        end
+      end
       return true, nil
     end,
   }
@@ -544,6 +601,9 @@ local function make_fake_host(opts)
       for pname, pdef in pairs(props) do
         assert(type(pname) == "string", "object schema missing properties")
         assert(type(pdef) == "table" and type(pdef.type) == "string", "invalid property schema: " .. tostring(pname))
+        if pdef.type == "array" then
+          assert(type(pdef.items) == "table" and type(pdef.items.type) == "string", "array schema missing items: " .. pname)
+        end
         if pdef.enum ~= nil then
           assert(type(pdef.enum) == "table" and is_array(pdef.enum), "enum must be an array: " .. pname)
         end
@@ -578,10 +638,16 @@ local function make_fake_host(opts)
       }, nil
     end,
     tools = function(_ctx, o)
+      local list
       if o.audience == "research_sub" then
-        return { { name = "read" }, { name = "grep" }, { name = "index" }, { name = "glob" } }, nil
+        list = { { name = "read" }, { name = "grep" }, { name = "index" }, { name = "glob" } }
+      else
+        list = { { name = "read" }, { name = "edit" }, { name = "write" }, { name = "bash" } }
       end
-      return { { name = "read" }, { name = "edit" }, { name = "write" }, { name = "bash" } }, nil
+      if o.spec and vision_specs[o.spec] then
+        table.insert(list, { name = "view_image" })
+      end
+      return list, nil
     end,
     system_prompt = function(_ctx, o)
       return "BASE_SYSTEM(" .. tostring(o.prompt_id) .. ")", nil
@@ -1630,6 +1696,213 @@ case("trace_falls_back_to_on_event_records_retries_sets_tui_lines_and_card_heade
   assert_eq(host._tools.triad_step.header({ action = "senior_review" }), "triad [senior review]")
   assert_eq(host._tools.triad_step.header({ action = "refine_and_senior_review" }), "triad [refine -> senior review]")
   assert_eq(host._tools.triad_status.header({ artifact = "activity" }), "triad status: activity")
+end)
+
+case("forwards_pasted_session_images_with_vision_gating_and_mid_workflow_sync", function()
+  local TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+  local TINY_JPG_B64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+    -- Architect and Reviewer have vision; Implementer is text-only initially.
+    vision_specs = {
+      ["mistral/mistral-large-latest"] = true,
+      ["google/gemini-2.5-flash"] = true,
+      ["openai/gpt-5.4"] = true,
+    },
+    session_messages = {
+      -- Turn 1: user pastes a screenshot earlier in the chat
+      {
+        role = "user",
+        content = {
+          { type = "image", source = { media_type = "image/png", data = TINY_PNG_B64, width = 1280, height = 720 } },
+          { type = "text", text = "Look at this UI overlap bug." },
+        },
+      },
+      { role = "assistant", content = { { type = "text", text = "I see the overlapping panel." } } },
+      -- Turn 2: user invokes maki-triad without re-pasting the image
+      { role = "user", content = { { type = "text", text = "Use maki-triad to fix the bug visible in the image." } } },
+      {
+        role = "assistant",
+        content = { { type = "tool_use", id = "tu-cur", name = "triad_start", input = { task = "Fix UI overlap" } } },
+      },
+    },
+  })
+  Triad.setup(nil, host)
+
+  -- Stage 1 (Architect — vision enabled): receives saved image path and view_image instruction.
+  local r1 = host._tools.triad_start.handler({ task = "Fix UI overlap bug from screenshot" }, ctx)
+  assert_eq(r1.is_error, nil)
+  local img1_path = "/state/sessions/data/" .. ctx:session_id() .. "/maki-triad/attachments/image-01.png"
+  assert(host._files[img1_path] ~= nil and #host._files[img1_path] > 0, "extracted PNG should be persisted")
+  assert_contains(host._calls[1].message, "## Attached Images (Inspect with `view_image`)")
+  assert_contains(host._calls[1].message, img1_path)
+  assert_contains(host._calls[1].message, "PNG, 1280x720")
+  assert_contains(r1.llm_output, "Attached Images:** 1 (viewable by this model via `view_image`)")
+
+  -- Stage 2 (Implementer — text-only): gets fallback note, NOT view_image instruction.
+  local r2 = host._tools.triad_step.handler({ action = "implement" }, ctx)
+  assert_eq(r2.is_error, nil)
+  assert_contains(host._calls[2].message, "## Attached Images (Not Directly Viewable by This Model)")
+  assert_not_contains(host._calls[2].message, "Call the `view_image` tool")
+  assert_contains(r2.llm_output, "Attached Images:** 1 (this model has no vision in Maki")
+
+  -- Stage 3 (Peer Reviewer — vision enabled): fresh session gets image-01.png with view_image instruction.
+  local r3 = host._tools.triad_step.handler({ action = "peer_review" }, ctx)
+  assert_eq(r3.is_error, nil)
+  assert_contains(host._calls[3].message, "## Attached Images (Inspect with `view_image`)")
+  assert_contains(host._calls[3].message, img1_path)
+
+  -- Mid-workflow: user pastes a NEW screenshot before refinement + senior review!
+  table.insert(host._outer_messages, {
+    role = "user",
+    content = {
+      { type = "image", source = { media_type = "image/jpeg", data = TINY_JPG_B64, width = 800, height = 600 } },
+      { type = "text", text = "Still slightly clipped on the right; send to a vision model to refine." },
+    },
+  })
+
+  -- Override implementer with a vision model (`openai/gpt-5.4`): since the earlier implementer run
+  -- was text-only (`role_seen_images.implementer == 0`), the new vision implementer gets BOTH images!
+  local r4 = host._tools.triad_step.handler({
+    action = "refine_and_senior_review",
+    feedback_mode = "review_plus_user",
+    user_feedback = "Fix right-side clipping shown in the new screenshot.",
+    model = "openai/gpt-5.4",
+  }, ctx)
+  assert_eq(r4.is_error, nil)
+  local img2_path = "/state/sessions/data/" .. ctx:session_id() .. "/maki-triad/attachments/image-02.jpg"
+  assert(host._files[img2_path] ~= nil and #host._files[img2_path] > 0, "mid-workflow JPG should be persisted")
+  assert_contains(host._calls[4].message, img1_path)
+  assert_contains(host._calls[4].message, img2_path)
+
+  -- Stage 5 (Senior Reviewer — resumed vision Architect): already saw image-01.png, so ONLY asked to view image-02.jpg!
+  local r5 = host._tools.triad_step.handler({ action = "senior_review" }, ctx)
+  assert_eq(r5.is_error, nil)
+  assert_eq(host._calls[5].resumed, true)
+  assert_contains(host._calls[5].message, "## Newly Attached Images (Inspect with `view_image`)")
+  assert_contains(host._calls[5].message, img2_path)
+  assert_not_contains(host._calls[5].message, img1_path)
+
+  -- triad_status lists both attached images.
+  local st = host._tools.triad_status.handler({}, ctx)
+  assert_eq(st.is_error, nil)
+  assert_contains(st.llm_output, "## Attached Images")
+  assert_contains(st.llm_output, img1_path)
+  assert_contains(st.llm_output, img2_path)
+end)
+
+case("duo_resumed_implementer_does_not_re_request_already_seen_images", function()
+  local TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      implementer_model = "mistral/mistral-large-latest",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+    vision_specs = {
+      ["mistral/mistral-large-latest"] = true,
+      ["google/gemini-2.5-flash"] = true,
+    },
+    session_messages = {
+      {
+        role = "user",
+        content = {
+          { type = "image", source = { media_type = "image/png", data = TINY_PNG_B64, width = 640, height = 480 } },
+          { type = "text", text = "/user:triad fix badge spacing" },
+        },
+      },
+    },
+  })
+  Triad.setup(nil, host)
+
+  -- Stage 1 (Duo researcher — vision): sees image-01.png.
+  assert_eq(host._tools.triad_start.handler({ task = "Fix badge spacing" }, ctx).is_error, nil)
+  assert_contains(host._calls[1].message, "image-01.png")
+
+  -- Stage 2 (Duo implementer — resumed from Stage 1 checkpoint): already inspected image-01.png, no duplicate prompt section!
+  assert_eq(host._tools.triad_step.handler({ action = "implement" }, ctx).is_error, nil)
+  assert_eq(host._calls[2].resumed, true)
+  assert_not_contains(host._calls[2].message, "image-01.png")
+
+  -- Stage 3 (Duo reviewer — fresh session): receives image-01.png.
+  assert_eq(host._tools.triad_step.handler({ action = "peer_review" }, ctx).is_error, nil)
+  assert_contains(host._calls[3].message, "image-01.png")
+end)
+
+case("session_image_segment_ignores_prior_successful_runs_but_keeps_failed_ones", function()
+  local TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+  local msgs = {
+    -- Old workflow's screenshot + successful triad_start
+    { role = "user", content = { { type = "image", source = { media_type = "image/png", data = TINY_PNG_B64 } } } },
+    { role = "assistant", content = { { type = "tool_use", id = "old-ok", name = "triad_start", input = {} } } },
+    { role = "user", content = { { type = "tool_result", tool_use_id = "old-ok", content = "ok", is_error = false } } },
+    -- New workflow's screenshot + a failed triad_start attempt (e.g. bad model typo)
+    { role = "user", content = { { type = "image", source = { media_type = "image/png", data = TINY_PNG_B64 } } } },
+    { role = "assistant", content = { { type = "tool_use", id = "new-err", name = "triad_start", input = {} } } },
+    { role = "user", content = { { type = "tool_result", tool_use_id = "new-err", content = "bad model", is_error = true } } },
+    -- Current retry call
+    { role = "assistant", content = { { type = "tool_use", id = "cur", name = "triad_start", input = {} } } },
+  }
+  assert_eq(Images.find_segment_start(msgs), 4, "should start after last successful triad_start result (msg 3)")
+
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+    vision_specs = { ["mistral/mistral-large-latest"] = true },
+    session_messages = msgs,
+  })
+  Triad.setup(nil, host)
+
+  local r1 = host._tools.triad_start.handler({ task = "Retry after model typo" }, ctx)
+  assert_eq(r1.is_error, nil)
+  assert_contains(host._calls[1].message, "image-01.png")
+  assert_not_contains(host._calls[1].message, "image-02.png")
+end)
+
+case("explicit_images_validation_dedup_and_disable_session_forwarding", function()
+  local TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+  local host, ctx = make_fake_host({
+    plugin_opts = {
+      architect_model = "mistral/mistral-large-latest",
+      implementer_model = "deepseek/deepseek-chat",
+      reviewer_model = "google/gemini-2.5-flash",
+    },
+    vision_specs = { ["mistral/mistral-large-latest"] = true },
+    files = {
+      ["/repo/docs/mockup.png"] = "FAKE_PNG_BYTES",
+    },
+    session_messages = {
+      { role = "user", content = { { type = "image", source = { media_type = "image/png", data = TINY_PNG_B64 } } } },
+    },
+  })
+  Triad.setup(nil, host)
+
+  -- Nonexistent explicit image fails cleanly before spending tokens.
+  local bad = host._tools.triad_start.handler({
+    task = "Check mockup",
+    images = { "docs/missing.png" },
+  }, ctx)
+  assert_eq(bad.is_error, true)
+  assert_contains(bad.llm_output, "attached image file not found")
+  assert_eq(#host._calls, 0)
+
+  -- Disabling session forwarding skips pasted image but keeps explicit file (and deduplicates duplicates).
+  local ok = host._tools.triad_start.handler({
+    task = "Check mockup only",
+    include_session_images = false,
+    images = { "docs/mockup.png", "/repo/docs/mockup.png" },
+  }, ctx)
+  assert_eq(ok.is_error, nil)
+  assert_contains(host._calls[1].message, "/repo/docs/mockup.png")
+  assert_not_contains(host._calls[1].message, "image-01.png")
+  assert_contains(ok.llm_output, "Attached Images:** 1")
 end)
 
 print(string.format("\nResults: %d passed, %d failed", passed, failed))

@@ -66,6 +66,8 @@ Runs Stage 1 (Research & Implementation Plan) on Model 1 (read-only tools, check
 - When `pause_after_plan` is false (default), returns an Auto-Advance handoff instructing you to post a brief live status update in chat and immediately call `triad_step({ action = "implement" })` (which in turn hands off to `peer_review`), giving separate live progress cards per model in ACP/Zed.
 - When `pause_after_plan` is true, pauses for user approval before editing files.
 
+Images pasted by the user in this chat are automatically extracted and handed to any vision-capable Triad/Duo subagent via Maki's built-in `view_image` tool (and you can also pass workspace file paths in `images`). Still include a concise text summary of visual symptoms in `task` so any non-vision subagent model can follow along.
+
 Every model can be on a different provider (`provider/model-id`). Configured defaults from `init.lua` are used automatically unless overridden here.
 Always follow the "Action Required From Orchestrator" directive in the output (auto-advance with a short progress update, or display the plan/review verbatim and prompt the user at a decision gate).]],
     kind = "execute",
@@ -83,6 +85,15 @@ Always follow the "Action Required From Orchestrator" directive in the output (a
         extra_context = {
           type = "string",
           description = "Optional extra constraints, file hints, or acceptance criteria for Stage 1 research.",
+        },
+        images = {
+          type = "array",
+          items = { type = "string" },
+          description = "Optional explicit paths to image files (png/jpg/gif/webp) for vision-capable subagents to inspect via view_image (pasted chat screenshots are already forwarded automatically).",
+        },
+        include_session_images = {
+          type = "boolean",
+          description = "Whether to automatically extract images pasted in this chat session for vision-capable subagents (default: true).",
         },
         mode = {
           type = "string",
@@ -155,7 +166,7 @@ Always follow the "Action Required From Orchestrator" directive in the output (a
 
 Each call runs at most ONE subagent stage so ACP/Zed shows a distinct progress card and full command/tool activity trace per model. Follow any "Auto-Advance" handoff directive immediately (post a brief live status update in chat and call the next `triad_step`), and pause at User Decision Gates.
 
-Verbatim reviews are persisted inside plugin state—never re-paste them into `user_feedback`. Only put the user's own notes or custom review in `user_feedback`.
+Verbatim reviews are persisted inside plugin state—never re-paste them into `user_feedback`. Only put the user's own notes or custom review in `user_feedback`. Any new screenshots pasted by the user in chat since the last step are automatically forwarded to vision-capable subagents (or pass explicit file paths in `images`).
 
 Actions:
 - `implement`: Run Stage 2 initial implementation after Stage 1 research (auto-hands off to `peer_review` if `auto_initial_review` is enabled).
@@ -204,6 +215,11 @@ Actions:
         user_feedback = {
           type = "string",
           description = "Only the user's own custom review, notes, overrides, or plan revision instructions.",
+        },
+        images = {
+          type = "array",
+          items = { type = "string" },
+          description = "Optional explicit paths to new image files for vision-capable subagents to inspect via view_image (newly pasted chat screenshots are also forwarded automatically).",
         },
         model = {
           type = "string",

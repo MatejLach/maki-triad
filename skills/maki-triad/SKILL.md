@@ -16,7 +16,8 @@ Use this skill whenever the user asks to develop a feature or bug fix using the 
    - Pass `feedback_mode = "review_only"` to forward the saved review verbatim (do NOT copy the review into `user_feedback`).
    - Pass `feedback_mode = "review_plus_user"` with ONLY the user's extra notes/overrides in `user_feedback`.
    - Pass `feedback_mode = "user_only"` with ONLY the user's custom review/message in `user_feedback`.
-5. **Respect the checkpoint interaction mode** emitted by the plugin:
+5. **Pasted images & screenshots:** When the user pastes screenshot(s) in chat (either in the current turn or earlier in the same thread), `triad_start` and `triad_step` **automatically extract** them into Maki's session data directory so every **vision-capable** Triad/Duo subagent can inspect them directly via `view_image` (and you can also pass workspace file paths in `images`). Do NOT tell the user that the subagent models cannot see the image—still include a concise text summary of visual symptoms in `task` so any non-vision subagent model can follow along too.
+6. **Respect the checkpoint interaction mode** emitted by the plugin:
    - **Native `question` form (ACP elicitation / TUI):** Stream the full review/plan in your assistant message first, then immediately invoke the `question` tool with the 2 questions specified in the tool output (`Decision` single-select + `Notes` optional free-text).
      - If the user **dismisses** the form (`(question dismissed by user)`), do NOT advance—let them know the workflow is paused so they can inspect diffs in Zed/JetBrains and reply in normal chat whenever ready, then end your turn.
      - If the user **submits** the form, map their answer directly to `triad_step` and call it right away.
@@ -26,7 +27,7 @@ Use this skill whenever the user asks to develop a feature or bug fix using the 
 
 1. **Start (Stage 1 -> Stage 2 -> Stage 3, one card per model):**
    - Call `triad_start({ task = "<user request>", ... })` -> runs **Stage 1 (Research & Plan)** on Model 1.
-   - Optional overrides if the user mentions them: `mode` (`"auto"`, `"triad"`, or `"duo"`), `architect_model`, `implementer_model`, `reviewer_model`, `architect_thinking`, `implementer_thinking`, `reviewer_thinking`, `pause_after_plan`, `interaction`.
+   - Optional overrides if the user mentions them: `mode` (`"auto"`, `"triad"`, or `"duo"`), `architect_model`, `implementer_model`, `reviewer_model`, `architect_thinking`, `implementer_thinking`, `reviewer_thinking`, `pause_after_plan`, `interaction`, `images`, `include_session_images`.
    - **Mode detection:** `mode = "auto"` runs **3-model Triad** when all 3 models are configured, or **2-model Duo** (Model 1 = researcher + implementer, Model 2 = reviewer) when only `reviewer_model` + one of `implementer_model`/`architect_model` is configured. Passing `mode = "duo"` forces 2-model mode even when all 3 defaults are set.
    - If `pause_after_plan` is `true`, present the Stage 1 plan and wait for `approve_plan`, `revise_plan`, or `cancel`.
    - Otherwise, post a brief Stage 1 progress update and immediately call `triad_step({ action = "implement" })` (Stage 2), then post a brief Stage 2 progress update and immediately call `triad_step({ action = "peer_review" })` (Stage 3, unless `auto_initial_review` is `false`).

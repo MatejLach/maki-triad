@@ -70,6 +70,18 @@ local function load_saved_checkpoint(host, path)
   return cp
 end
 
+local function has_tool(tool_defs, target_name)
+  if type(tool_defs) ~= "table" then
+    return false
+  end
+  for _, def in ipairs(tool_defs) do
+    if type(def) == "table" and def.name == target_name then
+      return true
+    end
+  end
+  return false
+end
+
 --- Execute a single subagent turn (optionally resuming and/or persisting a checkpoint).
 -- opts:
 --   role            string   "architect" | "implementer" | "reviewer"
@@ -80,8 +92,9 @@ end
 --   prompt_id       string   "research" | "general"
 --   mcp             boolean
 --   extra_system    string?
---   message         string   Prompt when starting fresh (or resuming if message_resumed omitted)
+--   message         string?  Prompt when starting fresh (or resuming if message_resumed omitted)
 --   message_resumed string?  Optional alternate prompt used when checkpoint successfully loaded
+--   build_message   fn?      Optional function({ resumed = bool, supports_vision = bool }) -> string
 --   checkpoint_path string?  Path to load/save reusable conversation checkpoint
 --   transcript_path string?  Optional fallback path for saving a fresh run's transcript (used for command tracing)
 --   load_checkpoint boolean? Try to resume checkpoint_path
@@ -95,6 +108,9 @@ function M.run_subagent(host, ctx, opts)
   if tools_err then
     return nil, "failed to resolve tools for " .. opts.role .. " (" .. opts.model_spec .. "): " .. tostring(tools_err)
   end
+
+  -- Maki automatically includes `view_image` in `tool_defs` iff `opts.model_spec` has vision enabled.
+  local supports_vision = has_tool(tool_defs, "view_image")
 
   local base_system, sys_err = host.agent.system_prompt(ctx, {
     prompt_id = opts.prompt_id,
@@ -175,7 +191,15 @@ function M.run_subagent(host, ctx, opts)
     end
   end
 
-  local prompt_text = (resumed and opts.message_resumed) or opts.message
+  local prompt_text
+  if type(opts.build_message) == "function" then
+    prompt_text = opts.build_message({
+      resumed = resumed,
+      supports_vision = supports_vision,
+    })
+  else
+    prompt_text = (resumed and opts.message_resumed) or opts.message
+  end
 
   -- Always close the session on every path (including errors/cancellations).
   local ok, result, prompt_err = pcall(function()
@@ -242,9 +266,11 @@ function M.run_subagent(host, ctx, opts)
   return {
     text = text,
     resumed = resumed,
+    supports_vision = supports_vision,
     checkpoint_saved = checkpoint_saved and (opts.checkpoint_path and host.fs.metadata(opts.checkpoint_path) ~= nil),
     trace = trace,
     metrics = {
+      supports_vision = supports_vision,
       turns = stats.turns or 0,
       tool_calls = tool_calls or 0,
       failed_tool_calls = failed_calls,

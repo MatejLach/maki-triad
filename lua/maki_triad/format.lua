@@ -94,8 +94,26 @@ local function format_latest_activity(state)
   end
   local lines = {
     string.format("- **Stats:** %s", format_step_stats_line(entry)),
-    Trace.render_markdown(entry.calls, { max_entries = 100, expected_count = entry.tool_calls }),
   }
+  if type(state.images) == "table" and #state.images > 0 then
+    local vision_note
+    if entry.supports_vision == true then
+      vision_note = "viewable by this model via `view_image`"
+    elseif entry.supports_vision == false then
+      vision_note = "this model has no vision in Maki — relied on text description"
+    else
+      vision_note = "forwarded to subagent"
+    end
+    table.insert(
+      lines,
+      string.format(
+        "- **Attached Images:** %d (%s)",
+        #state.images,
+        vision_note
+      )
+    )
+  end
+  table.insert(lines, Trace.render_markdown(entry.calls, { max_entries = 100, expected_count = entry.tool_calls }))
   return table.concat(lines, "\n")
 end
 
@@ -830,6 +848,22 @@ function M.status(state)
       )
     end
     table.insert(lines, '- Run `triad_status({ artifact = "activity" })` for the full per-command trace.')
+  end
+
+  if type(state.images) == "table" and #state.images > 0 then
+    table.insert(lines, "\n## Attached Images")
+    for i, img in ipairs(state.images) do
+      local meta = {}
+      if img.origin == "session" then
+        table.insert(meta, "pasted in chat")
+      else
+        table.insert(meta, "attached file")
+      end
+      if img.width and img.height then
+        table.insert(meta, string.format("%dx%d", img.width, img.height))
+      end
+      table.insert(lines, string.format("%d. `%s` (%s)", i, tostring(img.path), table.concat(meta, ", ")))
+    end
   end
 
   if state.artifacts and next(state.artifacts) ~= nil then

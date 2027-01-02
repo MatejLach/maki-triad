@@ -6,6 +6,7 @@
 local Config = require("maki_triad.config")
 local Format = require("maki_triad.format")
 local Git = require("maki_triad.git")
+local Images = require("maki_triad.images")
 local Prompts = require("maki_triad.prompts")
 local Runner = require("maki_triad.runner")
 local State = require("maki_triad.state")
@@ -100,15 +101,24 @@ local function is_duo(state)
   return state and state.mode == "duo"
 end
 
+local function build_images_section(state, role, run_ctx)
+  local pending, is_update = Images.pending_for_role(state, role, run_ctx.resumed == true)
+  return Images.format_prompt_section(pending, {
+    supports_vision = run_ctx.supports_vision == true,
+    is_update = is_update,
+  })
+end
+
 local function run_architect_plan(host, ctx, paths, state, extra_context, override_model, override_thinking)
   local duo = is_duo(state)
+  local role = duo and "implementer" or "architect"
   local model_spec = override_model or (duo and state.models.implementer or state.models.architect)
   local thinking = override_thinking ~= nil and override_thinking
     or (duo and state.thinking.implementer or state.thinking.architect)
   local checkpoint_path = duo and paths.implementer_checkpoint or paths.architect_checkpoint
 
   local res, err = Runner.run_subagent(host, ctx, {
-    role = duo and "implementer" or "architect",
+    role = role,
     display_name = (duo and "duo:researcher (" or "triad:architect (") .. model_spec .. ")",
     model_spec = model_spec,
     thinking = thinking,
@@ -116,7 +126,9 @@ local function run_architect_plan(host, ctx, paths, state, extra_context, overri
     prompt_id = "research",
     mcp = duo and state.options.include_mcp_implementer or state.options.include_mcp_architect,
     extra_system = duo and Prompts.DUO_RESEARCHER_SYSTEM_ADDENDUM or Prompts.ARCHITECT_SYSTEM_ADDENDUM,
-    message = Prompts.research_plan(state.task, extra_context, duo),
+    build_message = function(run_ctx)
+      return Prompts.research_plan(state.task, extra_context, duo, build_images_section(state, role, run_ctx))
+    end,
     checkpoint_path = checkpoint_path,
     load_checkpoint = false,
     save_checkpoint = true,
@@ -125,6 +137,7 @@ local function run_architect_plan(host, ctx, paths, state, extra_context, overri
     return nil, err
   end
 
+  Images.mark_seen(state, role, res.supports_vision)
   if duo then
     state.models.implementer = model_spec
     state.has_implementer_checkpoint = res.checkpoint_saved == true
@@ -136,13 +149,14 @@ local function run_architect_plan(host, ctx, paths, state, extra_context, overri
   state.plan_revision = (state.plan_revision or 0) + 1
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, duo and "implementer" or "architect", "research_plan", model_spec, res.metrics, res.trace)
+  State.record_step(state, role, "research_plan", model_spec, res.metrics, res.trace)
   State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
   return res, nil
 end
 
 local function run_architect_revise_plan(host, ctx, paths, state, user_feedback, override_model, override_thinking)
   local duo = is_duo(state)
+  local role = duo and "implementer" or "architect"
   local model_spec = override_model or (duo and state.models.implementer or state.models.architect)
   local thinking = override_thinking ~= nil and override_thinking
     or (duo and state.thinking.implementer or state.thinking.architect)
@@ -150,7 +164,7 @@ local function run_architect_revise_plan(host, ctx, paths, state, user_feedback,
   local has_cp = duo and (state.has_implementer_checkpoint == true) or (state.has_architect_checkpoint == true)
 
   local res, err = Runner.run_subagent(host, ctx, {
-    role = duo and "implementer" or "architect",
+    role = role,
     display_name = (duo and "duo:researcher-revise (" or "triad:architect-revise (") .. model_spec .. ")",
     model_spec = model_spec,
     thinking = thinking,
@@ -158,8 +172,16 @@ local function run_architect_revise_plan(host, ctx, paths, state, user_feedback,
     prompt_id = "research",
     mcp = duo and state.options.include_mcp_implementer or state.options.include_mcp_architect,
     extra_system = duo and Prompts.DUO_RESEARCHER_SYSTEM_ADDENDUM or Prompts.ARCHITECT_SYSTEM_ADDENDUM,
-    message = Prompts.revise_plan(state.task, state.plan, user_feedback, false, duo),
-    message_resumed = Prompts.revise_plan(state.task, state.plan, user_feedback, true, duo),
+    build_message = function(run_ctx)
+      return Prompts.revise_plan(
+        state.task,
+        state.plan,
+        user_feedback,
+        run_ctx.resumed == true,
+        duo,
+        build_images_section(state, role, run_ctx)
+      )
+    end,
     checkpoint_path = checkpoint_path,
     load_checkpoint = has_cp,
     save_checkpoint = true,
@@ -168,6 +190,7 @@ local function run_architect_revise_plan(host, ctx, paths, state, user_feedback,
     return nil, err
   end
 
+  Images.mark_seen(state, role, res.supports_vision)
   if duo then
     state.models.implementer = model_spec
     state.has_implementer_checkpoint = res.checkpoint_saved == true
@@ -179,7 +202,7 @@ local function run_architect_revise_plan(host, ctx, paths, state, user_feedback,
   state.plan_revision = (state.plan_revision or 0) + 1
   state.failed_step = nil
   state.last_error = nil
-  State.record_step(state, duo and "implementer" or "architect", "revise_plan", model_spec, res.metrics, res.trace)
+  State.record_step(state, role, "revise_plan", model_spec, res.metrics, res.trace)
   State.write_artifact(host, paths, state, "plan", string.format("01-plan-r%d.md", state.plan_revision), res.text)
   return res, nil
 end
@@ -200,8 +223,15 @@ local function run_implementer_initial(host, ctx, paths, state, user_notes, over
     prompt_id = "general",
     mcp = state.options.include_mcp_implementer,
     extra_system = duo and Prompts.DUO_IMPLEMENTER_SYSTEM_ADDENDUM or Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
-    message = Prompts.implement_initial(state.task, state.plan or "", user_notes, false),
-    message_resumed = Prompts.implement_initial(state.task, state.plan or "", user_notes, true),
+    build_message = function(run_ctx)
+      return Prompts.implement_initial(
+        state.task,
+        state.plan or "",
+        user_notes,
+        run_ctx.resumed == true,
+        build_images_section(state, "implementer", run_ctx)
+      )
+    end,
     checkpoint_path = paths.implementer_checkpoint,
     load_checkpoint = can_resume_research,
     save_checkpoint = true,
@@ -210,6 +240,7 @@ local function run_implementer_initial(host, ctx, paths, state, user_notes, over
     return nil, err
   end
 
+  Images.mark_seen(state, "implementer", res.supports_vision)
   state.models.implementer = model_spec
   state.implementation_round = (state.implementation_round or 0) + 1
   state.latest_implementation = res.text
@@ -235,27 +266,6 @@ local function run_implementer_refine(host, ctx, paths, state, refine_opts, over
 
   local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
 
-  local prompt_fresh = Prompts.refine_implementation({
-    task = state.task,
-    plan = state.plan,
-    reviewer_label = refine_opts.reviewer_label,
-    review_text = refine_opts.review_text,
-    feedback_mode = refine_opts.feedback_mode,
-    user_feedback = refine_opts.user_feedback,
-    resumed = false,
-    changes = changes,
-  })
-  local prompt_resumed = Prompts.refine_implementation({
-    task = state.task,
-    plan = state.plan,
-    reviewer_label = refine_opts.reviewer_label,
-    review_text = refine_opts.review_text,
-    feedback_mode = refine_opts.feedback_mode,
-    user_feedback = refine_opts.user_feedback,
-    resumed = true,
-    changes = changes,
-  })
-
   local res, err = Runner.run_subagent(host, ctx, {
     role = "implementer",
     display_name = (duo and "duo:implementer-refine (" or "triad:implementer-refine (") .. model_spec .. ")",
@@ -265,8 +275,19 @@ local function run_implementer_refine(host, ctx, paths, state, refine_opts, over
     prompt_id = "general",
     mcp = state.options.include_mcp_implementer,
     extra_system = duo and Prompts.DUO_IMPLEMENTER_SYSTEM_ADDENDUM or Prompts.IMPLEMENTER_SYSTEM_ADDENDUM,
-    message = prompt_fresh,
-    message_resumed = prompt_resumed,
+    build_message = function(run_ctx)
+      return Prompts.refine_implementation({
+        task = state.task,
+        plan = state.plan,
+        reviewer_label = refine_opts.reviewer_label,
+        review_text = refine_opts.review_text,
+        feedback_mode = refine_opts.feedback_mode,
+        user_feedback = refine_opts.user_feedback,
+        resumed = run_ctx.resumed == true,
+        changes = changes,
+        images_section = build_images_section(state, "implementer", run_ctx),
+      })
+    end,
     checkpoint_path = paths.implementer_checkpoint,
     load_checkpoint = state.has_implementer_checkpoint == true,
     save_checkpoint = true,
@@ -275,6 +296,7 @@ local function run_implementer_refine(host, ctx, paths, state, refine_opts, over
     return nil, err
   end
 
+  Images.mark_seen(state, "implementer", res.supports_vision)
   state.models.implementer = model_spec
   state.implementation_round = (state.implementation_round or 0) + 1
   state.latest_implementation = res.text
@@ -310,7 +332,17 @@ local function run_peer_review(host, ctx, paths, state, override_model, override
     prompt_id = "research",
     mcp = state.options.include_mcp_reviewer,
     extra_system = duo and Prompts.DUO_REVIEWER_SYSTEM_ADDENDUM or Prompts.REVIEWER_SYSTEM_ADDENDUM,
-    message = Prompts.peer_review(state.task, state.plan, state.latest_implementation, changes, next_round, duo),
+    build_message = function(run_ctx)
+      return Prompts.peer_review(
+        state.task,
+        state.plan,
+        state.latest_implementation,
+        changes,
+        next_round,
+        duo,
+        build_images_section(state, "reviewer", run_ctx)
+      )
+    end,
     checkpoint_path = nil,
     transcript_path = paths.reviewer_transcript,
     load_checkpoint = false,
@@ -320,6 +352,7 @@ local function run_peer_review(host, ctx, paths, state, override_model, override
     return nil, nil, err
   end
 
+  Images.mark_seen(state, "reviewer", res.supports_vision)
   state.models.reviewer = model_spec
   state.peer_review_round = next_round
   state.latest_peer_review = res.text
@@ -344,25 +377,6 @@ local function run_senior_review(host, ctx, paths, state, override_model, overri
   local changes = Git.collect_changes(host, state.baseline, state.options.max_diff_bytes)
   local next_round = (state.senior_review_round or 0) + 1
 
-  local prompt_fresh = Prompts.senior_review({
-    task = state.task,
-    plan = state.plan,
-    impl_summary = state.latest_implementation,
-    peer_review = state.latest_peer_review,
-    changes = changes,
-    round_num = next_round,
-    resumed = false,
-  })
-  local prompt_resumed = Prompts.senior_review({
-    task = state.task,
-    plan = state.plan,
-    impl_summary = state.latest_implementation,
-    peer_review = state.latest_peer_review,
-    changes = changes,
-    round_num = next_round,
-    resumed = true,
-  })
-
   local res, err = Runner.run_subagent(host, ctx, {
     role = "architect",
     display_name = "triad:senior-reviewer (" .. model_spec .. ")",
@@ -372,8 +386,18 @@ local function run_senior_review(host, ctx, paths, state, override_model, overri
     prompt_id = "research",
     mcp = state.options.include_mcp_architect,
     extra_system = Prompts.ARCHITECT_SYSTEM_ADDENDUM,
-    message = prompt_fresh,
-    message_resumed = prompt_resumed,
+    build_message = function(run_ctx)
+      return Prompts.senior_review({
+        task = state.task,
+        plan = state.plan,
+        impl_summary = state.latest_implementation,
+        peer_review = state.latest_peer_review,
+        changes = changes,
+        round_num = next_round,
+        resumed = run_ctx.resumed == true,
+        images_section = build_images_section(state, "architect", run_ctx),
+      })
+    end,
     checkpoint_path = paths.architect_checkpoint,
     load_checkpoint = state.has_architect_checkpoint == true,
     save_checkpoint = true,
@@ -382,6 +406,7 @@ local function run_senior_review(host, ctx, paths, state, override_model, overri
     return nil, nil, err
   end
 
+  Images.mark_seen(state, "architect", res.supports_vision)
   state.models.architect = model_spec
   state.senior_review_round = next_round
   state.latest_senior_review = res.text
@@ -505,10 +530,19 @@ function M.start(host, base_cfg, input, ctx)
       include_mcp_reviewer = cfg.include_mcp_reviewer,
       max_diff_bytes = cfg.max_diff_bytes,
       save_artifacts_dir = cfg.save_artifacts_dir,
+      forward_session_images = cfg.forward_session_images,
     },
     baseline = baseline,
   })
   state.extra_context = trim(input.extra_context)
+
+  local _, img_err = Images.collect_initial(host, ctx, paths, state, {
+    forward_session_images = cfg.forward_session_images,
+    explicit_paths = input.images,
+  })
+  if img_err then
+    return error_result(img_err)
+  end
 
   local _, save_err = State.save(host, paths, state)
   if save_err then
@@ -650,6 +684,16 @@ function M.step(host, _base_cfg, input, ctx)
       "# Triad Workflow Cancelled\n- **Run ID:** `" .. state.run_id .. "`\n- Workspace files were left untouched.",
       "cancelled"
     )
+  end
+
+  if state.stage ~= STAGES.CANCELLED then
+    local _, img_err = Images.sync_new(host, ctx, paths, state, {
+      forward_session_images = state.options and state.options.forward_session_images ~= false,
+      explicit_paths = input.images,
+    })
+    if img_err then
+      return error_result(img_err)
+    end
   end
 
   if action == "retry" then

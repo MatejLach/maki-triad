@@ -357,6 +357,7 @@ maki trust add
 | `include_mcp_reviewer` | `boolean` | `false` | Expose session MCP tools to the reviewer. |
 | `max_diff_bytes` | `integer` | `65536` | Max bytes of inline `git diff` + new untracked files embedded in review prompts (min `4096`). |
 | `save_artifacts_dir` | `string` | `nil` | Optional workspace-relative directory (e.g. `".maki/triad"`) to mirror Markdown plan & review files. |
+| `forward_session_images` | `boolean` | `true` | Automatically extract images pasted in the outer chat session into Maki's session data dir so vision-capable subagents can inspect them via `view_image`. |
 
 ---
 
@@ -432,6 +433,15 @@ Or run a lighter **2-model Duo** pass (one researcher + implementer, one reviewe
 ```
 
 While the implementer runs, any file edits or shell commands requiring approval appear as normal permission prompts in Zed/JetBrains prefixed with `triad:implementer (<provider/model>)` (or `duo:implementer (<provider/model>)`).
+
+#### 4. Screenshots & Pasted Images
+
+When you paste screenshot(s) in Zed/JetBrains chat (either in the same message as `/user:triad` or in an earlier turn of the same thread, or even mid-workflow before a refinement pass):
+
+- `triad_start` and `triad_step` automatically extract the pasted image(s) into Maki's per-session plugin data directory (`~/.local/state/maki/sessions/data/<session>/maki-triad/attachments/`, keeping your Git working tree clean and compatible with `maki-acp-sandbox`).
+- Every Triad/Duo subagent whose configured model has vision enabled in Maki automatically receives instructions to inspect the image(s) via Maki's built-in `view_image` tool (with zero extra permission prompts).
+- Resumed checkpoints only ask the subagent to view *newly* pasted images; any text-only subagent model automatically falls back to the written task/plan description without attempting to call `view_image`.
+- You can also pass explicit image file paths via `images = { "docs/mockup.png" }`, or disable automatic outer-chat extraction per run with `include_session_images = false` (or globally with `forward_session_images = false`).
 
 ---
 
